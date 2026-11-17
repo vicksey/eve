@@ -1,0 +1,28 @@
+/* The three big "current reading" tiles. */
+
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+
+.tile .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tile .label { color: var(--ink-2); font-size: 14px; font-weight: 500; display: flex; gap: 8px; align-items: center; }
+.tile .value { font-size: 44px; font-weight: 600; margin: 10px 0 4px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.tile .value .unit { font-size: 20px; color: var(--ink-3); font-weight: 500; margin-left: 2px; }
+.tile .range { font-size: 13px; color: var(--ink-3); }
+
+/* Tablets: stack */
+@media (max-width: 820px) {
+  .tiles { grid-template-columns: 1fr; gap: 12px; }
+}
+
+/* Phones: compact tiles. Label + range on the left, number on the right. */
+@media (max-width: 600px) {
+  .tiles { gap: 10px; }
+  .tile {
+    display: grid; grid-template-columns: 1fr auto; align-items: center;
+    grid-template-areas: "top value" "range value";
+    row-gap: 6px;
+  }
+  .tile .top { grid-area: top; justify-content: flex-start; flex-wrap: wrap; }
+  .tile .value { grid-area: value; font-size: 32px; margin: 0; }
+  .tile .value .unit { font-size: 16px; }
+  .tile .range { grid-area: range; font-size: 12px; }
+}

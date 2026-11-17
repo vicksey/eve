@@ -3,22 +3,35 @@
 CS 147 project, Group 27. An ESP32 plant monitor: soil moisture + temperature + humidity,
 local alerts (red LED + OLED), and readings uploaded over Wi-Fi to a dashboard.
 
+## Setup (once)
+
+1. Install VS Code with the **PlatformIO** extension, and Python 3.
+2. Copy `include/secrets_example.h` to `include/secrets.h` (gitignored) and fill in:
+   - `WIFI_SSID` / `WIFI_PASSWORD`: a **2.4 GHz** network (a phone hotspot works; eduroam doesn't)
+   - `SERVER_URL`: `"http://<laptop-ip>:5000/api/readings"`, or `""` to skip Wi-Fi
+   - `DEVICE_ID`: `"eve-1"`, `"eve-2"`, ... (one per board)
+3. `pip install flask`
+
+## Run
+
+**Device:** plug in the ESP32, then in PlatformIO click **Upload** and open the **Serial Monitor**
+(115200 baud). You should see a reading every 2 s, also shown on the OLED.
+
+**Server + dashboard:** `python server/app.py`, then open http://localhost:5000.
+Each reading the ESP32 sends (every 30 s) is printed in the terminal and saved to `server/readings.csv`.
+
+> The dashboard shows **fake data** for now (`server/dashboard/js/source.js`).
+> If uploads fail (`-> -1` in the Serial Monitor): laptop and ESP32 must be on the same network,
+> allow Python through the Windows firewall, and check the laptop IP hasn't changed.
+
 ## Layout
 
 | Path | What it is |
 |---|---|
 | `src/main.cpp` | Firmware: read sensors, check thresholds, show on OLED, POST to server |
 | `include/iot_*.h` | Kit helpers copied from the labs (pins, OLED, Wi-Fi) |
-| `include/secrets_example.h` | Copy to `include/secrets.h` and fill in (gitignored) |
-| `server/app.py` | Minimal Flask server: stores readings in a CSV, shows a table |
-
-## Setup
-
-1. Open this folder in VS Code with PlatformIO.
-2. Copy `include/secrets_example.h` to `include/secrets.h` and fill in Wi-Fi + `SERVER_URL`.
-3. Build, upload, and open the Serial Monitor at 115200 baud.
-4. (Optional) Run the server on a laptop on the same network:
-   `pip install flask` then `python server/app.py`, and open http://localhost:5000.
+| `server/app.py` | Flask server: saves readings to a CSV, serves the dashboard |
+| `server/dashboard/` | Dashboard: `index.html`, `css/`, `js/` (`components/` has one file per section) |
 
 ## Wiring
 
@@ -35,8 +48,8 @@ once the soil sensor is wired.
 
 ## TODO
 
-- Calibrate `SOIL_RAW_DRY` / `SOIL_RAW_WET` in `src/main.cpp`
-- Per-plant thresholds set from the dashboard
+- Connect the dashboard to real readings (`GET /api/readings` in `app.py`, replace `MockSource`)
+- Save per-plant thresholds on the server and have the ESP32 fetch them
 - Email alerts in `server/app.py`
-- Charts of history on the dashboard
+- Calibrate `SOIL_RAW_DRY` / `SOIL_RAW_WET` in `src/main.cpp`
 - Buffer readings while Wi-Fi is down (72-hour run)

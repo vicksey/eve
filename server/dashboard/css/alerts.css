@@ -1,0 +1,13 @@
+/* "Recent alerts" log. */
+
+#alertLog { list-style: none; margin: 0; padding: 0; }
+#alertLog li { display: flex; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+#alertLog li:last-child { border-bottom: 0; }
+#alertLog time { color: var(--ink-3); font-variant-numeric: tabular-nums; min-width: 70px; }
+#alertLog .empty { color: var(--ink-3); }
+
+/* Phones: time on its own line above the message */
+@media (max-width: 600px) {
+  #alertLog li { flex-direction: column; gap: 2px; }
+  #alertLog time { font-size: 12px; }
+}

@@ -1,0 +1,52 @@
+/* Alert settings drawer (opened by the bell). Side drawer on desktop, bottom sheet on phones. */
+
+#scrim { position: fixed; inset: 0; background: rgba(20, 30, 22, 0.35); display: none; }
+#scrim.show { display: block; }
+
+#settings {
+  position: fixed; top: 0; right: 0; height: 100%; width: min(420px, 100%);
+  background: var(--surface); border-left: 1px solid var(--line);
+  transform: translateX(100%); transition: transform 0.2s ease;
+  display: flex; flex-direction: column;
+}
+#settings.show { transform: none; }
+#settings .head { padding: 20px 24px; border-bottom: 1px solid var(--line); display: flex; align-items: center; }
+#settings .head h2 { margin: 0; font-size: 18px; color: var(--forest); }
+#settings .body { padding: 8px 24px 24px; overflow: auto; flex: 1; overscroll-behavior: contain; }
+#settings .foot { padding: 16px 24px; border-top: 1px solid var(--line); display: flex; gap: 10px; }
+
+/* ---- Form ---- */
+fieldset { border: 0; padding: 0; margin: 20px 0 0; }
+legend { font-weight: 600; font-size: 14px; margin-bottom: 4px; color: var(--ink); }
+.hint { font-size: 12px; color: var(--ink-3); margin: 0 0 10px; }
+.field { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0; }
+.field label { font-size: 14px; color: var(--ink-2); }
+.num { display: flex; align-items: center; gap: 6px; }
+.num input {
+  width: 84px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px;
+  background: #fff; text-align: right; font-variant-numeric: tabular-nums;
+}
+.num input:focus, .text input:focus { outline: 2px solid var(--leaf); outline-offset: 1px; }
+.num span { color: var(--ink-3); font-size: 13px; width: 22px; }
+.text input { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.switch { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--ink-2); margin: 10px 0; cursor: pointer; }
+.switch input { accent-color: var(--leaf); width: 16px; height: 16px; flex-shrink: 0; }
+.error { color: var(--crit); font-size: 13px; min-height: 18px; margin-top: 8px; }
+
+/* ---- Phones: bottom sheet ---- */
+@media (max-width: 600px) {
+  #settings {
+    top: auto; bottom: 0; width: 100%; height: auto; max-height: 90dvh;
+    border-left: 0; border-top: 1px solid var(--line); border-radius: 18px 18px 0 0;
+    transform: translateY(100%);
+  }
+  #settings .head { padding: 16px 18px; }
+  #settings .body { padding: 4px 18px 18px; }
+  #settings .foot { padding: 12px 18px calc(12px + env(safe-area-inset-bottom)); }
+  #settings .foot .btn { flex: 1; }
+
+  /* 16px+ inputs stop iPhones from zooming in on focus; taller for thumbs */
+  .num input, .text input { font-size: 16px; min-height: 44px; }
+  .switch { min-height: 36px; }
+  .switch input { width: 20px; height: 20px; }
+}

@@ -1,0 +1,48 @@
+/* Top bar: logo, DEMO tag, live indicator, plant picker, alerts bell. */
+
+.app-header {
+  background: var(--forest); color: #F4EEDF;
+  padding: 14px var(--page-pad); padding-top: calc(14px + env(safe-area-inset-top));
+  display: flex; align-items: center; gap: 16px;
+}
+
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand h1 { font-size: 20px; margin: 0; letter-spacing: 0.04em; }
+.brand small { color: #B9C9B4; font-size: 13px; }
+
+.demo-tag {
+  font-size: 11px; padding: 3px 8px; border-radius: 999px;
+  background: #F4EEDF; color: var(--forest); font-weight: 600; letter-spacing: 0.04em;
+}
+
+.live { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #D5E2CF; }
+.live .dot { width: 8px; height: 8px; border-radius: 50%; background: #7BC488; animation: pulse 2s infinite; }
+@keyframes pulse { 50% { opacity: 0.35; } }
+
+.app-header select {
+  min-height: 40px;
+  background: #2A4E33; color: #F4EEDF; border: 1px solid #3D6447;
+  border-radius: 8px; padding: 6px 10px;
+}
+
+.app-header .btn { background: transparent; color: #F4EEDF; border-color: #3D6447; }
+.app-header .btn:hover { background: #2A4E33; }
+
+/* Bell + red dot that shows while something is out of range */
+.bell { position: relative; display: inline-flex; }
+.bell-badge {
+  position: absolute; top: -2px; right: -2px;
+  width: 9px; height: 9px; border-radius: 50%;
+  background: #E5484D; box-shadow: 0 0 0 2px var(--forest);
+}
+
+/* ---- Phones: two rows. Row 1 = logo, tag, plant, bell. Row 2 = live status. ---- */
+@media (max-width: 600px) {
+  .app-header { flex-wrap: wrap; gap: 8px 10px; padding-top: calc(10px + env(safe-area-inset-top)); padding-bottom: 10px; }
+  .brand small { display: none; }
+  .brand h1 { font-size: 18px; }
+  .live { order: 10; width: 100%; font-size: 12px; }
+  .bell-btn { width: 44px; padding: 0; }
+  .bell-btn .btn-text { display: none; }
+  .app-header select { min-height: 44px; }
+}

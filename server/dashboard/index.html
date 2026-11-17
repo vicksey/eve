@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1F3D27">
+<title>EVE Dashboard</title>
+<!--
+  EVE dashboard.
+  NOT connected to the backend yet: it runs on fake data (js/source.js).
+  Served by server/app.py: run `python server/app.py`, open http://localhost:5000.
+  (Uses ES modules, so double-clicking this file won't work.)
+-->
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/header.css">
+<link rel="stylesheet" href="css/tiles.css">
+<link rel="stylesheet" href="css/charts.css">
+<link rel="stylesheet" href="css/table.css">
+<link rel="stylesheet" href="css/alerts.css">
+<link rel="stylesheet" href="css/settings.css">
+</head>
+<body>
+
+<!-- ============ Header ============ -->
+<header class="app-header">
+  <div class="brand">
+    <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 21c0-6 0-9 6-14-7 0-10 4-10 8 0 2 1 3 4 6z" fill="#7BC488"/>
+      <path d="M12 21c0-4-1-7-6-9 0 4 2 7 6 9z" fill="#B9DDB1"/>
+    </svg>
+    <div>
+      <h1>EVE</h1>
+      <small>Environmental Vitality Engine</small>
+    </div>
+  </div>
+  <span class="demo-tag" title="Fake data. Not connected to the server yet.">DEMO</span>
+  <div class="spacer"></div>
+  <div class="live"><span class="dot"></span><span id="lastUpdate">Waiting for data...</span></div>
+  <label class="device-picker">
+    <span class="sr-only">Plant</span>
+    <select id="deviceSelect">
+      <option value="eve-1">eve-1</option>
+      <option value="eve-2">eve-2</option>
+    </select>
+  </label>
+  <button class="btn bell-btn" id="openSettings" aria-label="Alert settings">
+    <span class="bell">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/>
+        <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+      </svg>
+      <span class="bell-badge" id="bellBadge" hidden></span>
+    </span>
+    <span class="btn-text">Alerts</span>
+  </button>
+</header>
+
+<main>
+  <!-- ============ Alert banner ============ -->
+  <div id="banner" role="alert"><span aria-hidden="true">⚠</span><span id="bannerText"></span></div>
+
+  <!-- ============ Stat tiles (filled by js/components/tiles.js) ============ -->
+  <section class="tiles" id="tiles"></section>
+
+  <!-- ============ Charts (js/components/charts.js) ============ -->
+  <div class="section-head">
+    <h2>Recent history</h2>
+    <span class="sub">Green band = healthy range</span>
+  </div>
+  <section class="charts" id="charts"></section>
+
+  <!-- ============ Readings table (js/components/table.js) ============ -->
+  <div class="section-head">
+    <h2>Readings table</h2>
+    <button class="btn" id="toggleTable">Show table</button>
+  </div>
+  <div class="card" id="tableWrap">
+    <table>
+      <thead><tr><th>Time</th><th>Soil</th><th>Temp</th><th>Humidity</th></tr></thead>
+      <tbody id="tableBody"></tbody>
+    </table>
+  </div>
+
+  <!-- ============ Alert log (js/components/alerts.js) ============ -->
+  <div class="section-head">
+    <h2>Recent alerts</h2>
+    <span class="sub">Logged when a reading leaves its healthy range</span>
+  </div>
+  <div class="card"><ul id="alertLog"><li class="empty">No alerts yet.</li></ul></div>
+</main>
+
+<!-- ============ Alert settings drawer (js/components/settings.js) ============ -->
+<div id="scrim"></div>
+<aside id="settings" aria-label="Alert settings" aria-hidden="true">
+  <div class="head">
+    <h2>Alert settings</h2>
+    <div class="spacer"></div>
+    <button class="btn" id="closeSettings" aria-label="Close">✕</button>
+  </div>
+  <form class="body" id="settingsForm" novalidate>
+    <p class="hint" style="margin-top:16px">
+      You get an alert when a reading goes past one of these limits.
+      They only apply to <b id="settingsDevice">eve-1</b>.
+    </p>
+
+    <fieldset>
+      <legend>🌱 Soil moisture</legend>
+      <div class="field"><label for="minSoil">Alert below</label>
+        <div class="num"><input id="minSoil" type="number" inputmode="numeric" min="0" max="100" step="1"><span>%</span></div></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>🌡 Temperature</legend>
+      <div class="field"><label for="minTemp">Alert below</label>
+        <div class="num"><input id="minTemp" type="number" inputmode="decimal" min="-20" max="60" step="0.5"><span>°C</span></div></div>
+      <div class="field"><label for="maxTemp">Alert above</label>
+        <div class="num"><input id="maxTemp" type="number" inputmode="decimal" min="-20" max="60" step="0.5"><span>°C</span></div></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>💧 Humidity</legend>
+      <div class="field"><label for="minHum">Alert below</label>
+        <div class="num"><input id="minHum" type="number" inputmode="numeric" min="0" max="100" step="1"><span>%</span></div></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Where alerts go</legend>
+      <label class="switch"><input type="checkbox" id="notifyDevice"> Red LED and message on the device</label>
+      <label class="switch"><input type="checkbox" id="notifyEmail"> Email</label>
+      <div class="text"><input id="email" type="email" autocomplete="email" placeholder="you@example.com" aria-label="Email address"></div>
+      <p class="hint" style="margin-top:8px">Email alerts aren't built on the server yet.</p>
+    </fieldset>
+
+    <div class="error" id="settingsError" role="alert"></div>
+  </form>
+  <div class="foot">
+    <button class="btn primary" id="saveSettings">Save</button>
+    <button class="btn" id="resetSettings">Reset to defaults</button>
+  </div>
+</aside>
+
+<div id="toast" role="status"></div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

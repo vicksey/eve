@@ -1,0 +1,14 @@
+/* Collapsible readings table. */
+
+#tableWrap { display: none; margin-top: 12px; max-height: 320px; overflow: auto; -webkit-overflow-scrolling: touch; }
+#tableWrap.show { display: block; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--ink-2); font-weight: 600; position: sticky; top: 0; background: var(--surface); }
+td { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 600px) {
+  #tableWrap { padding: 4px 8px; }
+  th, td { padding: 8px 6px; }
+}

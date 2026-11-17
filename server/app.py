@@ -1,8 +1,8 @@
-# EVE dashboard server (minimal starting point).
+# EVE server: receives readings from the ESP32 and serves the dashboard.
 #   pip install flask
 #   python server/app.py
+# Dashboard:  http://localhost:5000
 # ESP32 POSTs JSON to http://<this-laptop-ip>:5000/api/readings
-# Open http://localhost:5000 in a browser to see the latest readings.
 
 import csv
 import os
@@ -10,9 +10,17 @@ from datetime import datetime
 
 from flask import Flask, request
 
-app = Flask(__name__)
-CSV_PATH = os.path.join(os.path.dirname(__file__), "readings.csv")
+HERE = os.path.dirname(__file__)
+
+# Files in server/dashboard/ are served at the site root (/, /css/..., /js/...).
+app = Flask(__name__, static_folder=os.path.join(HERE, "dashboard"), static_url_path="")
+CSV_PATH = os.path.join(HERE, "readings.csv")
 FIELDS = ["time", "device", "soil_raw", "soil_pct", "temp_c", "humidity"]
+
+
+@app.get("/")
+def dashboard():
+    return app.send_static_file("index.html")
 
 
 @app.post("/api/readings")
@@ -31,26 +39,6 @@ def add_reading():
     print(row)
     # TODO: check per-plant thresholds here and send an email alert.
     return "OK"
-
-
-@app.get("/")
-def dashboard():
-    rows = []
-    if os.path.exists(CSV_PATH):
-        with open(CSV_PATH) as f:
-            rows = list(csv.DictReader(f))[-20:]
-
-    # TODO: replace this table with charts of historical trends.
-    header = "".join(f"<th>{k}</th>" for k in FIELDS)
-    body = "".join(
-        "<tr>" + "".join(f"<td>{r[k]}</td>" for k in FIELDS) + "</tr>"
-        for r in reversed(rows)
-    )
-    return (
-        "<meta http-equiv='refresh' content='10'>"
-        "<h1>EVE Dashboard</h1>"
-        f"<table border=1><tr>{header}</tr>{body}</table>"
-    )
 
 
 if __name__ == "__main__":
