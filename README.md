@@ -20,6 +20,24 @@ local alerts (red LED + OLED), and readings uploaded over Wi-Fi to a dashboard.
 **Server + dashboard:** `python server/app.py`, then open http://localhost:5000.
 The ESP32 sends a reading every 30 s; it's saved to `server/readings.csv` and shows up on the dashboard.
 
+Flask creates `server/readings.csv` with a header on startup. Each successful
+`POST /api/readings` is written to disk before the server replies `200 OK`, and
+the terminal prints `Saved reading to ...`. The dashboard reads that same CSV
+through `GET /api/readings` and polls for updates every 5 s. You can inspect
+http://localhost:5000/api/readings directly; `[]` means no readings have arrived.
+The file persists when Flask restarts.
+
+`WIFI_SSID` is your Wi-Fi network's name and `WIFI_PASSWORD` is its password.
+Replace both placeholders in `include/secrets.h` and upload the firmware after
+saving. The ESP32 and laptop must use the same reachable network. If you switch
+to a phone hotspot, update `SERVER_URL` to the laptop's new IP on that hotspot.
+
+To verify CSV persistence and the dashboard API using temporary test files:
+
+```sh
+python3 -m unittest discover -s server -p 'test_*.py'
+```
+
 **No board?**
 - `python server/fake_esp32.py` (second terminal) sends made-up readings to the server.
   Options: `--device eve-2`, `--soil`, `--interval 2`.
@@ -27,6 +45,30 @@ The ESP32 sends a reading every 30 s; it's saved to `server/readings.csv` and sh
 
 > If uploads fail (`-> -1` in the Serial Monitor): laptop and ESP32 must be on the same network,
 > allow Python through the Windows firewall, and check the laptop IP hasn't changed.
+
+## Test the temperature sensor connection
+
+Connect the ESP32 over USB and wire the DHT11 as listed below. Close any Serial
+Monitor, then run this in a PlatformIO terminal:
+
+```sh
+pio test -e esp32dev -f test_dht_connection
+```
+
+This uploads a standalone hardware test (no Wi-Fi or OLED required). It tries up
+to three times, two seconds apart, to read temperature and humidity from the
+DHT11 on GPIO27. `PASSED` means the sensor responded with valid data; `FAILED`
+means it did not respond successfully, so check power, ground, the data wire,
+and the pull-up resistor for a bare sensor. Disconnect any buzzer from GPIO27.
+The test prints the readings or wiring checks at 115200 baud.
+
+To compile the test without uploading or running it:
+
+```sh
+pio test -e esp32dev -f test_dht_connection --without-uploading --without-testing
+```
+
+After testing, restore the plant monitor firmware with `pio run -e esp32dev -t upload`.
 
 ## Layout
 
