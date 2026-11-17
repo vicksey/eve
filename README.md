@@ -43,13 +43,12 @@ The ESP32 sends a reading every 30 s; it's saved to `server/readings.csv` and sh
 | Part | Pin |
 |---|---|
 | Soil sensor AOUT | GPIO36 (VP). VCC to 3.3 V, GND to GND |
-| BME280 SDA / SCL | GPIO21 / GPIO22, VCC to 3.3 V |
+| DHT11 (temp + humidity) | DATA to GPIO27, VCC to 3V3, GND to GND. Bare 4-pin sensor: 4.7k-10k pull-up from DATA to 3V3, pin 3 unused |
 | SPI OLED | same as labs (CS 5, DC 16, RST 17, SCK 18, MOSI 23) |
 | Alert LED | LED_1 (GPIO2, red) |
 
-The firmware tries the BME280 at both 0x76 and 0x77. If the kit's BMP280 is also on the
-bus at the same address, unplug it. Set `SOIL_SENSOR_CONNECTED = true` in `src/main.cpp`
-once the soil sensor is wired.
+GPIO27 is also the kit's buzzer pin, so don't wire the buzzer while the DHT11 is on it.
+Set `SOIL_SENSOR_CONNECTED = true` in `src/main.cpp` once the soil sensor is wired.
 
 ## TODO
 
