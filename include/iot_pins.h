@@ -21,7 +21,8 @@ namespace IoTPins {
 
   // EVE: capacitive soil moisture sensor v1.2 analog output (AOUT).
   // Must be an ADC1 pin: ADC2 pins stop working while Wi-Fi is on.
-  constexpr uint8_t SOIL_ADC   = 36;   // a.k.a. VP, ADC1 input-only pin
+  // NOTE: same pin as MPU6050_INT below (unused in EVE).
+  constexpr uint8_t SOIL_ADC   = 35;   // D35, ADC1 input-only pin
 
   // EVE: DHT11 temperature + humidity data pin (4.7k-10k pull-up to 3V3 if it's a bare 4-pin sensor).
   // NOTE: same pin as BUZZER above. Don't wire the buzzer while the DHT11 is on 27.

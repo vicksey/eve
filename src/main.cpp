@@ -16,10 +16,10 @@
 constexpr uint32_t READ_INTERVAL_MS = 2000;  // DHT11 can't be read faster than once a second
 constexpr uint32_t SEND_INTERVAL_MS = 30000;
 
-// ---- Soil sensor ----
-// Set to true once the soil sensor is wired. While false, soil is skipped
+// ---- Soil sensor (capacitive, AOUT on GPIO35) ----
+// Set to false if the soil sensor is unplugged
 // (an unconnected pin reads random values and would trigger "Water me!").
-constexpr bool SOIL_SENSOR_CONNECTED = false;
+constexpr bool SOIL_SENSOR_CONNECTED = true;
 
 // Soil sensor calibration:
 // TODO: Watch "soilRaw" in the Serial Monitor with the sensor in dry air / dry soil,
@@ -27,6 +27,7 @@ constexpr bool SOIL_SENSOR_CONNECTED = false;
 //       Capacitive sensors read HIGHER when dry.
 constexpr int SOIL_RAW_DRY = 3000;
 constexpr int SOIL_RAW_WET = 1300;
+constexpr int SOIL_SAMPLES = 10;  // average several reads to smooth out ADC noise
 
 // ---- Default thresholds (local alerts work even without the dashboard) ----
 // TODO: let the dashboard override these per plant.
@@ -45,13 +46,29 @@ struct Reading {
 DHT dht(IoTPins::DHT_DATA, DHT11);
 Reading latest = {};
 
+// Average of SOIL_SAMPLES analog reads (0-4095).
+int readSoilRaw() {
+  long sum = 0;
+  for (int i = 0; i < SOIL_SAMPLES; i++) {
+    sum += analogRead(IoTPins::SOIL_ADC);
+    delay(2);
+  }
+  return sum / SOIL_SAMPLES;
+}
+
 Reading readSensors() {
   Reading r;
-  r.soilRaw = -1;  // -1 = no soil sensor
+  r.soilRaw = -1;  // -1 = no soil reading (sent to the dashboard as "No data")
   r.soilPct = -1;
   if (SOIL_SENSOR_CONNECTED) {
-    r.soilRaw = analogRead(IoTPins::SOIL_ADC);
-    r.soilPct = constrain(map(r.soilRaw, SOIL_RAW_DRY, SOIL_RAW_WET, 0, 100), 0, 100);
+    r.soilRaw = readSoilRaw();
+    // A working sensor never reads the very ends of the range (about 1100-3000 in practice).
+    // 0 or 4095 almost always means a loose wire, so don't trust it.
+    if (r.soilRaw < 50 || r.soilRaw > 4050) {
+      Serial.printf("Soil raw=%d looks wrong. Check AOUT->D35, VCC->3V3, GND.\n", r.soilRaw);
+    } else {
+      r.soilPct = constrain(map(r.soilRaw, SOIL_RAW_DRY, SOIL_RAW_WET, 0, 100), 0, 100);
+    }
   }
   // NAN if the DHT11 didn't answer (bad wiring, missing pull-up, or an occasional glitch).
   // NAN is sent to the server as null, which the dashboard shows as "No data".
@@ -62,7 +79,7 @@ Reading readSensors() {
 
 // Returns a short alert message for the OLED, or "" if everything is fine.
 String checkAlerts(const Reading& r) {
-  if (SOIL_SENSOR_CONNECTED && r.soilPct < minSoilPct) return "Water me!";
+  if (r.soilPct >= 0 && r.soilPct < minSoilPct) return "Water me!";
   if (r.humidity < minHumidityPct) return "Too dry: mist me";
   if (r.tempC < minTempC) return "Too cold";
   if (r.tempC > maxTempC) return "Too hot";
@@ -145,7 +162,9 @@ void loop() {
     Serial.printf("soilRaw=%d soil=%d%% temp=%.1fC hum=%.1f%% %s\n",
                   latest.soilRaw, latest.soilPct, latest.tempC, latest.humidity, alert.c_str());
 
-    iotDisplayLines(SOIL_SENSOR_CONNECTED ? "Soil: " + String(latest.soilPct) + "%" : String("Soil: n/a"),
+    iotDisplayLines(!SOIL_SENSOR_CONNECTED ? String("Soil: n/a")
+                    : latest.soilPct < 0 ? String("Soil: --")
+                    : "Soil: " + String(latest.soilPct) + "%",
                     "Temp: " + fmtValue(latest.tempC, " C"),
                     "Hum:  " + fmtValue(latest.humidity, "%"),
                     alert.length() ? alert : String(WiFi.isConnected() ? "OK  WiFi" : "OK  no WiFi"));
