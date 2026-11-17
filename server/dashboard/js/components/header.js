@@ -1,0 +1,58 @@
+// Header pieces that change: the plant picker, the live/stale/offline status, the DEMO tag.
+// Also the "No new data" notice above the charts (it shares the status logic).
+
+import { STALE_MS } from "../config.js";
+import { isDemo } from "../source.js";
+import { state } from "../state.js";
+import { $, fmtAgo, fmtWhen } from "../utils.js";
+
+export function initHeader({ onSelectDevice }) {
+  $("demoTag").hidden = !isDemo;
+  $("deviceSelect").onchange = (e) => onSelectDevice(e.target.value);
+}
+
+// Fills the plant picker. Always includes the plant being shown, even if it has no data yet.
+export function renderDevicePicker(devices) {
+  const list = devices.includes(state.device) ? devices : [state.device, ...devices];
+  const sel = $("deviceSelect");
+  if (sel.dataset.list !== list.join()) {
+    sel.replaceChildren(...list.map((d) => new Option(d, d)));
+    sel.dataset.list = list.join();
+  }
+  sel.value = state.device;
+}
+
+// Small status in the header, plus a bigger notice above the charts when something's wrong.
+export function renderStatus() {
+  const last = state.readings.at(-1);
+  let text, mode = "", notice = null;  // notice = { title, sub } when there's a problem
+
+  if (state.loading) {
+    text = "Loading...";
+  } else if (!state.online) {
+    text = "Can't reach server"; mode = "offline";
+    notice = { title: "Can't reach the server",
+      sub: "Is server/app.py still running? The dashboard will reconnect on its own." };
+  } else if (!last) {
+    text = "Waiting for data..."; mode = "stale";
+    notice = { title: `No readings from ${state.device} yet`,
+      sub: "Check the board is powered, on Wi-Fi, and has SERVER_URL set in secrets.h." };
+  } else if (!isDemo && Date.now() - new Date(last.time) > STALE_MS) {
+    text = `No new data since ${fmtWhen(last.time)}`; mode = "stale";
+    notice = { title: `No new data from ${state.device} for ${fmtAgo(last.time)}`,
+      sub: `Last reading at ${fmtWhen(last.time)}. Check the board is powered and on Wi-Fi.` };
+  } else {
+    text = `Updated ${fmtWhen(last.time)}`;
+  }
+
+  $("live").className = `live ${mode}`;
+  $("lastUpdate").textContent = text;
+
+  const box = $("statusNotice");
+  box.hidden = !notice;
+  if (notice) {
+    box.className = `notice ${mode}`;
+    box.querySelector("[data-title]").textContent = notice.title;
+    box.querySelector("[data-sub]").textContent = notice.sub;
+  }
+}

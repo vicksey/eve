@@ -14,10 +14,10 @@ export function saveThresholds(device, t) {
   localStorage.setItem(`eve-thresholds-${device}`, JSON.stringify(t));
 }
 
-// Returns { level: "ok"|"warn"|"crit", text, message } for one metric.
+// Returns { level: "ok"|"warn"|"crit"|"none", text, message } for one metric.
 // The messages match what the device shows on its OLED.
 export function evaluate(key, value, t) {
-  if (value == null || Number.isNaN(value)) return { level: "warn", text: "No data" };
+  if (value == null || Number.isNaN(value)) return { level: "none", text: "No data" };
   if (key === "soil_pct" && value < t.minSoil) return { level: "crit", text: "Low", message: "Water me!" };
   if (key === "humidity" && value < t.minHum)  return { level: "warn", text: "Low", message: "Too dry: mist me" };
   if (key === "temp_c"   && value < t.minTemp) return { level: "warn", text: "Low", message: "Too cold" };

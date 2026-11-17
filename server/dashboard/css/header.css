@@ -18,6 +18,8 @@
 .live { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #D5E2CF; }
 .live .dot { width: 8px; height: 8px; border-radius: 50%; background: #7BC488; animation: pulse 2s infinite; }
 @keyframes pulse { 50% { opacity: 0.35; } }
+.live.stale .dot   { background: #D9B65C; animation: none; }   /* no recent readings */
+.live.offline .dot { background: #E5484D; animation: none; }   /* server not answering */
 
 .app-header select {
   min-height: 40px;

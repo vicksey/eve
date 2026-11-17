@@ -1,12 +1,64 @@
-// Where readings come from. Right now: fake data.
+// Where readings come from.
+//   ApiSource:  real readings from server/app.py (default)
+//   MockSource: fake data, for working on the look without a board (open the page with ?demo)
 //
-// TODO(backend): replace MockSource with a source that reads from server/app.py, e.g.
-//   history:   fetch(`/api/readings?device=${device}&limit=${n}`).then(r => r.json())
-//   subscribe: poll that endpoint every few seconds, call onReading for new rows
-// Readings use the same shape the ESP32 POSTs:
-//   { time, device, soil_pct, temp_c, humidity }
+// Both have the same shape:
+//   devices()                     -> Promise<["eve-1", ...]>
+//   history(device, n)            -> Promise<[reading, ...]>  oldest first
+//   subscribe(device, lastTime, onReadings, onStatus) -> stop()
+//       onReadings([reading, ...]) is called with new readings
+//       onStatus(true/false) says whether the server answered
+// A reading: { time, device, soil_pct, temp_c, humidity }  (any value can be null)
 
-import { MOCK_INTERVAL_MS } from "./config.js";
+import { HISTORY_POINTS, MOCK_INTERVAL_MS, POLL_MS } from "./config.js";
+
+export const isDemo = new URLSearchParams(location.search).has("demo");
+
+// ---------------------------------------------------------------------
+// Real data from the server
+// ---------------------------------------------------------------------
+
+async function getJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url} -> ${res.status}`);
+  return res.json();
+}
+
+const readingsUrl = (device, limit, since) =>
+  `/api/readings?device=${encodeURIComponent(device)}&limit=${limit}` +
+  (since ? `&since=${encodeURIComponent(since)}` : "");
+
+const ApiSource = {
+  devices: () => getJSON("/api/devices"),
+
+  history: (device, n) => getJSON(readingsUrl(device, n)),
+
+  // Polls for readings newer than lastTime. Waits for each request to finish before the next.
+  subscribe(device, lastTime, onReadings, onStatus = () => {}) {
+    let stopped = false;
+    let timer;
+    async function poll() {
+      try {
+        const rows = await getJSON(readingsUrl(device, HISTORY_POINTS, lastTime));
+        if (stopped) return;
+        if (rows.length) {
+          lastTime = rows.at(-1).time;
+          onReadings(rows);
+        }
+        onStatus(true);
+      } catch {
+        if (!stopped) onStatus(false);
+      }
+      if (!stopped) timer = setTimeout(poll, POLL_MS);
+    }
+    timer = setTimeout(poll, POLL_MS);
+    return () => { stopped = true; clearTimeout(timer); };
+  },
+};
+
+// ---------------------------------------------------------------------
+// Fake data (?demo)
+// ---------------------------------------------------------------------
 
 const MockSource = (() => {
   const state = {};  // per-device random walk
@@ -26,15 +78,16 @@ const MockSource = (() => {
   }
 
   return {
+    async devices() { return ["eve-1", "eve-2"]; },
     async history(device, n) {
       const now = Date.now();
       return Array.from({ length: n }, (_, i) => step(device, now - (n - 1 - i) * MOCK_INTERVAL_MS));
     },
-    subscribe(device, onReading) {
-      const id = setInterval(() => onReading(step(device, Date.now())), MOCK_INTERVAL_MS);
+    subscribe(device, lastTime, onReadings, onStatus = () => {}) {
+      const id = setInterval(() => { onReadings([step(device, Date.now())]); onStatus(true); }, MOCK_INTERVAL_MS);
       return () => clearInterval(id);
     },
   };
 })();
 
-export const source = MockSource;
+export const source = isDemo ? MockSource : ApiSource;

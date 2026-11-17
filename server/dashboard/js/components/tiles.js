@@ -5,7 +5,7 @@ import { state } from "../state.js";
 import { evaluate, rangeText } from "../thresholds.js";
 import { $, fmt } from "../utils.js";
 
-const CHIP_ICON = { ok: "✓", warn: "!", crit: "!" };
+const CHIP_ICON = { ok: "✓", warn: "!", crit: "!", none: "–" };
 
 export function buildTiles() {
   $("tiles").innerHTML = METRICS.map((m) => `

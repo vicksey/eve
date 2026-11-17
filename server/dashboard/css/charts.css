@@ -11,6 +11,8 @@
 }
 .chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .chart text { font-size: 11px; fill: var(--ink-3); font-variant-numeric: tabular-nums; }
+.chart text.chart-empty { font-size: 14px; }
+.chart text.gap-label { fill: var(--ink-2); font-weight: 600; }   /* "↻ 5:40 PM" where data resumes */
 
 .tooltip {
   position: absolute; pointer-events: none; display: none;

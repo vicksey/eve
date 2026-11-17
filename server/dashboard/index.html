@@ -7,8 +7,8 @@
 <title>EVE Dashboard</title>
 <!--
   EVE dashboard.
-  NOT connected to the backend yet: it runs on fake data (js/source.js).
   Served by server/app.py: run `python server/app.py`, open http://localhost:5000.
+  Shows real readings from the server. Add ?demo to the URL for fake data (js/source.js).
   (Uses ES modules, so double-clicking this file won't work.)
 -->
 <link rel="stylesheet" href="css/base.css">
@@ -33,15 +33,12 @@
       <small>Environmental Vitality Engine</small>
     </div>
   </div>
-  <span class="demo-tag" title="Fake data. Not connected to the server yet.">DEMO</span>
+  <span class="demo-tag" id="demoTag" title="Fake data (?demo in the URL)" hidden>DEMO</span>
   <div class="spacer"></div>
-  <div class="live"><span class="dot"></span><span id="lastUpdate">Waiting for data...</span></div>
+  <div class="live" id="live"><span class="dot"></span><span id="lastUpdate">Connecting...</span></div>
   <label class="device-picker">
     <span class="sr-only">Plant</span>
-    <select id="deviceSelect">
-      <option value="eve-1">eve-1</option>
-      <option value="eve-2">eve-2</option>
-    </select>
+    <select id="deviceSelect"></select>
   </label>
   <button class="btn bell-btn" id="openSettings" aria-label="Alert settings">
     <span class="bell">
@@ -62,6 +59,12 @@
 
   <!-- ============ Stat tiles (filled by js/components/tiles.js) ============ -->
   <section class="tiles" id="tiles"></section>
+
+  <!-- ============ "No new data" notice, only shown when there's a problem (js/components/header.js) ============ -->
+  <div id="statusNotice" class="notice" role="status" hidden>
+    <span class="notice-icon" aria-hidden="true"></span>
+    <div><b data-title></b><div class="notice-sub" data-sub></div></div>
+  </div>
 
   <!-- ============ Charts (js/components/charts.js) ============ -->
   <div class="section-head">

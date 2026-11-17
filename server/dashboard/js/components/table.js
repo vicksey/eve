@@ -13,9 +13,11 @@ export function initTable() {
   };
 }
 
+const cell = (v, decimals, unit) => (v == null ? "–" : `${fmt(v, decimals)} ${unit}`);
+
 export function renderTable() {
   if (!isOpen()) return;
   $("tableBody").innerHTML = state.readings.slice(-30).reverse().map((r) => `
-    <tr><td>${fmtTime(r.time)}</td><td>${fmt(r.soil_pct, 0)} %</td>
-    <td>${fmt(r.temp_c, 1)} °C</td><td>${fmt(r.humidity, 1)} %</td></tr>`).join("");
+    <tr><td>${fmtTime(r.time)}</td><td>${cell(r.soil_pct, 0, "%")}</td>
+    <td>${cell(r.temp_c, 1, "°C")}</td><td>${cell(r.humidity, 1, "%")}</td></tr>`).join("");
 }

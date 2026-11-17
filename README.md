@@ -18,9 +18,13 @@ local alerts (red LED + OLED), and readings uploaded over Wi-Fi to a dashboard.
 (115200 baud). You should see a reading every 2 s, also shown on the OLED.
 
 **Server + dashboard:** `python server/app.py`, then open http://localhost:5000.
-Each reading the ESP32 sends (every 30 s) is printed in the terminal and saved to `server/readings.csv`.
+The ESP32 sends a reading every 30 s; it's saved to `server/readings.csv` and shows up on the dashboard.
 
-> The dashboard shows **fake data** for now (`server/dashboard/js/source.js`).
+**No board?**
+- `python server/fake_esp32.py` (second terminal) sends made-up readings to the server.
+  Options: `--device eve-2`, `--soil`, `--interval 2`.
+- http://localhost:5000/?demo shows fake data without the server's data at all (for styling work).
+
 > If uploads fail (`-> -1` in the Serial Monitor): laptop and ESP32 must be on the same network,
 > allow Python through the Windows firewall, and check the laptop IP hasn't changed.
 
@@ -30,7 +34,8 @@ Each reading the ESP32 sends (every 30 s) is printed in the terminal and saved t
 |---|---|
 | `src/main.cpp` | Firmware: read sensors, check thresholds, show on OLED, POST to server |
 | `include/iot_*.h` | Kit helpers copied from the labs (pins, OLED, Wi-Fi) |
-| `server/app.py` | Flask server: saves readings to a CSV, serves the dashboard |
+| `server/app.py` | Flask server: saves readings to a CSV, serves the dashboard + `/api/readings`, `/api/devices` |
+| `server/fake_esp32.py` | Sends fake readings, for testing without the board |
 | `server/dashboard/` | Dashboard: `index.html`, `css/`, `js/` (`components/` has one file per section) |
 
 ## Wiring
@@ -48,7 +53,6 @@ once the soil sensor is wired.
 
 ## TODO
 
-- Connect the dashboard to real readings (`GET /api/readings` in `app.py`, replace `MockSource`)
 - Save per-plant thresholds on the server and have the ESP32 fetch them
 - Email alerts in `server/app.py`
 - Calibrate `SOIL_RAW_DRY` / `SOIL_RAW_WET` in `src/main.cpp`
