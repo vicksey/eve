@@ -140,7 +140,7 @@ class ReadingStorageTests(unittest.TestCase):
         with open(self.csv_path, "w", newline="") as f:
             f.write("time,device,custom\n2026-11-29T12:00:00,eve-1,keep me\n")
         server.ensure_storage()
-        self.client.post("/api/readings", json={"device": "eve-1", "sequence": 1})
+        self.client.post("/api/readings", json={"device": "eve-1", "boot_id": "migration-test", "sequence": 1})
         with open(self.csv_path, newline="") as f:
             rows = list(csv.DictReader(f))
         self.assertEqual(rows[0]["custom"], "keep me")
@@ -222,9 +222,9 @@ class SignedIntakeTests(unittest.TestCase):
                                            log=self.logs.append)
 
     def telemetry(self, seq, temp=22.0):
-        # Same shape and key order as publishReading() in src/main.cpp
-        return (f'{{"seq":{seq},"device":"eve-1","soil_raw":2140,"soil_pct":50,'
-                f'"temp_c":{temp},"humidity":48.0,"rssi":-61,"uptime_s":130}}').encode()
+        return json.dumps({"seq": seq, "device": "eve-1", "soil_raw": 2140, "soil_pct": 50,
+                           "temp_c": temp, "humidity": 48.0, "rssi": -61, "uptime_s": 130,
+                           "boot_id": "test-boot", "sequence": seq}, separators=(",", ":")).encode()
 
     def sig_msg(self, seq, sig):
         return json.dumps({"device": "eve-1", "seq": seq, "sig": sig}).encode()
@@ -271,13 +271,13 @@ class SignedIntakeTests(unittest.TestCase):
         self.assertFalse(self.intake.on_signature(self.sig_msg(1, sign(other, t))))
         self.assertEqual(self.saved(), [])
 
-    def test_replayed_reading_is_rejected(self):
+    def test_identical_replay_is_deduplicated_and_unknown_old_sequence_rejected(self):
         t = self.telemetry(7)
         sig = sign(self.key, t)
         self.intake.on_telemetry(t)
         self.assertTrue(self.intake.on_signature(self.sig_msg(7, sig)))
         self.intake.on_telemetry(t)  # attacker re-publishes the same valid pair
-        self.assertFalse(self.intake.on_signature(self.sig_msg(7, sig)))
+        self.assertTrue(self.intake.on_signature(self.sig_msg(7, sig)))  # idempotent duplicate re-ACK
         old = self.telemetry(3)  # or an older valid one
         self.intake.on_telemetry(old)
         self.assertFalse(self.intake.on_signature(self.sig_msg(3, sign(self.key, old))))
@@ -290,7 +290,8 @@ class SignedIntakeTests(unittest.TestCase):
         self.intake.on_signature(self.sig_msg(9, sign(self.key, t)))
         restarted = server.ReadingIntake({"eve-1": self.pubhex}, log=self.logs.append)
         restarted.on_telemetry(t)
-        self.assertFalse(restarted.on_signature(self.sig_msg(9, sign(self.key, t))))
+        self.assertTrue(restarted.on_signature(self.sig_msg(9, sign(self.key, t))))
+        self.assertEqual(len(self.saved()), 1)
 
     def test_unsigned_reading_expires_without_being_saved(self):
         self.intake.on_telemetry(self.telemetry(1))
@@ -305,10 +306,10 @@ class SignedIntakeTests(unittest.TestCase):
         self.assertTrue(self.intake.on_telemetry(t))
         self.assertEqual(self.saved()[0]["verified"], "yes")
 
-    def test_device_without_trusted_key_is_saved_unverified(self):
+    def test_device_without_trusted_key_is_rejected(self):
         intake = server.ReadingIntake({}, log=self.logs.append)
-        self.assertTrue(intake.on_telemetry(self.telemetry(1)))
-        self.assertEqual(self.saved()[0]["verified"], "")
+        self.assertFalse(intake.on_telemetry(self.telemetry(1)))
+        self.assertEqual(self.saved(), [])
 
     def test_garbage_and_html_device_ids_are_rejected(self):
         self.assertFalse(self.intake.on_telemetry(b"not json"))

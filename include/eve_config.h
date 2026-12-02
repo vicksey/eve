@@ -1,7 +1,7 @@
 #pragma once
 // EVE settings that are NOT secret, so they can live in Git.
 // Preferred credentials: Serial PROVISION within 3 s of boot, stored in NVS.
-// The local HTTP build also supports the ignored legacy secrets.h fallback.
+// Supported builds exclude the old secrets.h fallback and use NVS.
 
 // MQTT topics are iot/<TEAM_ID>/telemetry, iot/<TEAM_ID>/telemetry/sig, iot/<TEAM_ID>/pubkey.
 // Use the same TEAM_ID as your Lab 6 project (your broker credential may only be
@@ -14,6 +14,7 @@
 #define DEVICE_ID "eve-1"
 #endif
 
+constexpr const char* DEFAULT_MQTT_HOST = "o309d1ef.ala.us-east-1.emqxsl.com";
 constexpr uint16_t DEFAULT_MQTT_PORT = 8883;  // MQTT over TLS
 
 // NVS namespaces. FORGET clears the credentials only, never the sequence counter,

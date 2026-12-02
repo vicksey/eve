@@ -1,54 +1,42 @@
-# How to talk to our device (Lab 6 one-page sheet)
+# How to talk to EVE (CS147 final demo)
 
-No passwords on this sheet. This sheet documents main's retained, optional Lab 6
-MQTT transport (`esp32dev-mqtt`). The merged default is local HTTP/Node-RED;
-see README.md. The cloud path has not yet been reliability-qualified.
+Team `T27`, device default `eve-1`; public settings in `include/eve_config.h`.
+Broker: `o309d1ef.ala.us-east-1.emqxsl.com`, **MQTT/TLS 8883**, hostname/SNI and
+chain verified against **DigiCert Global Root G2**. No passwords on this sheet.
 
-**Team and device:** CS 147 Group 27, team ID `T27` (check `include/eve_config.h`). EVE plant monitor:
-soil moisture (capacitive sensor, GPIO35), temperature and humidity (DHT11, GPIO27), red alert LED
-and OLED. Device ID `eve-1`.
+| Topic | Device | Backend | Payload | Retained |
+|---|---|---|---|---|
+| `iot/T27/telemetry` | Publish | Subscribe | Existing environmental JSON + all health fields + `seq` | No |
+| `iot/T27/telemetry/sig` | Publish | Subscribe | `{device, seq, sig}`; 128 hex r\|\|s | No |
+| `iot/T27/pubkey` | Publish | Diagnostic subscribe | 128 hex public X\|\|Y; never automatically trusted | Yes |
+| `iot/T27/status/eve-1` | Publish + Last Will | Subscribe | `{device, boot_id, online}` | Yes |
+| `iot/T27/ack/eve-1` | Subscribe | Publish after durable storage | `stored:v1:<boot>:<sequence>:<sha256>` | No |
+| `iot/T27/server/status` | None | Publish + Last Will | `{online}` | Yes |
 
-**Network:** Wi-Fi, 2.4 GHz WPA2-Personal (a team member's home network or a phone hotspot).
-Broker: **[EMQX Serverless / HiveMQ Cloud host]**, port **8883**, TLS **on**. The device verifies the
-broker against **[ISRG Root X1 / DigiCert Global Root CA]** and checks the host name.
+The PubSubClient telemetry publisher is QoS 0 with application retries; the
+backend subscribes and publishes storage ACKs at QoS 1. Broker delivery QoS is not
+used as proof of CSV storage. Only a digest-matching receipt removes the queue
+head. ACK ACLs must forbid publishing by the device/test accounts.
 
-**Topics** (all under `iot/T27/`):
+**Serial 115200, LF:** `STATUS`, `PUBKEY`, `CA WRONG`, `CA GOOD`, `HELP`, `FORGET`,
+`PROVISION` (within three seconds of reset, or while unconfigured). `FORGET` clears
+credential NVS only and does not touch hardware keys or the replay namespace.
+No MQTT command subscriptions, BLE, OTA, or device HTTP server.
 
-| Topic | Direction | Payload example | Retained |
-|---|---|---|---|
-| `iot/T27/telemetry` | device publishes; server subscribes | `{"seq":12,"device":"eve-1","soil_raw":2140,"soil_pct":50,"temp_c":22.0,"humidity":48.0,"rssi":-61,"uptime_s":130}` | no |
-| `iot/T27/telemetry/sig` | device publishes; server subscribes | `{"device":"eve-1","seq":12,"sig":"<128 hex: r then s>"}` | no |
-| `iot/T27/pubkey` | device publishes | `<128 hex: P-256 X then Y>` | yes |
+**Payload:** `device`, `soil_raw`, `soil_pct`, `temp_c`, `humidity`, `boot_id`,
+`sequence`, `uptime_ms`, `sample_age_ms`, `wifi_rssi`, `free_heap`, `queued`,
+`dropped`, `seq`. Exact JSON bytes are SHA-256/ECDSA P-256 signed by ATECC608A
+slot 0. Receiver trusts the USB-enrolled public key, rejects invalid/unknown
+keys and old unknown replay sequences, and deduplicates identical retries.
 
-The device subscribes to nothing.
+**Hardware:** soil GPIO35, DHT11 GPIO27, I2C SDA21/SCL22, SPI OLED as existing
+kit wiring, red LED GPIO2. USB flashing only. No pin or key changes.
 
-**Commands it accepts:** none over MQTT. Over the USB Serial console (115200 baud): `STATUS`,
-`PUBKEY`, `CA WRONG`, `CA GOOD`, `FORGET`, `HELP`, and `PROVISION` (within 3 s of boot, or any time
-if no credentials are stored). No BLE. No HTTP on the device.
+**Limits:** NVS unencrypted, Serial unauthenticated, no secure boot/flash
+encryption on the kit. Physical USB/flash access is a threat; the raw NVS dump
+demo is deliberately disabled. RAM buffering is lost on reset; capacity is
+2,880 samples, with new generations dropped/counted when full. Flask is a
+localhost classroom UI, not a public authenticated web service.
 
-**What is authenticated:**
-- Broker login: per-device MQTT username and password (stored in NVS).
-- Server certificate: checked by the device (root CA above) and by our server.
-- Message signatures: every reading is signed by the ATECC608A (slot 0, P-256). The public key is
-  printed on the Serial console at boot; our server trusts only that key (copied in person), not the
-  one on the broker. The server rejects bad signatures and readings whose `seq` is not newer than the
-  last one saved.
-
-**What is NOT authenticated:** the USB Serial console (anyone with the board can run every command,
-including `PROVISION` and `FORGET`); the local dashboard (no login, plain HTTP, listens on the
-laptop only).
-
-**Physical interfaces:** micro-USB (serial console and flashing), BOOT and EN buttons, all header
-pins exposed, Qwiic I²C port with the ATECC608A.
-
-**How it is updated:** USB flashing with PlatformIO only. No OTA. Firmware images are not signed
-(no secure boot: kit boards must not have eFuses burned).
-
-**Known weak spots (what we'd attack first):**
-1. Dump NVS over USB (`read_flash 0x9000 0x5000`) to read the Wi-Fi and broker passwords. NVS is
-   not encrypted (no flash encryption).
-2. Use the unauthenticated Serial console to `FORGET` or re-`PROVISION` the board onto your own broker.
-3. Flash your own firmware over USB (no secure boot).
-4. With a broker credential that can publish to `iot/T27/#`: replay or forge readings. Our server
-   should reject them (`tools/attack_demo.py`), the shared RAM queue buffers 2,880 samples while offline, but resets lose queued samples
-   and a QoS 0 publish does not confirm server storage.
+Use [setup](cloud_setup.md), [runbook](demo_runbook.md), and
+[architecture](architecture.md) for operations and presentation questions.

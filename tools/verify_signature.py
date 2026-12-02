@@ -25,13 +25,15 @@ HEX128 = re.compile(r"\b[0-9a-fA-F]{128}\b")
 
 
 def verify(pubkey_hex, message, sig_hex):
-    key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b"\x04" + bytes.fromhex(pubkey_hex))
-    sig = bytes.fromhex(sig_hex)
-    der = utils.encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big"))
     try:
-        key.verify(der, message.encode(), ec.ECDSA(hashes.SHA256()))  # hashes with SHA-256, like the firmware
+        key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b"\x04" + bytes.fromhex(pubkey_hex))
+        sig = bytes.fromhex(sig_hex)
+        if len(sig) != 64:
+            return False
+        der = utils.encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big"))
+        key.verify(der, message.encode(), ec.ECDSA(hashes.SHA256()))
         return True
-    except InvalidSignature:
+    except (InvalidSignature, ValueError, TypeError):
         return False
 
 
@@ -60,10 +62,12 @@ def main():
     p.add_argument("--pubkey")
     p.add_argument("--msg")
     p.add_argument("--sig")
+    p.add_argument("--tamper", action="store_true", help="also prove a modified version of each actual message fails")
     a = p.parse_args()
 
     if a.log:
-        text = open(a.log, errors="replace").read()
+        with open(a.log, errors="replace") as f:
+            text = f.read()
         good = bad = 0
         for logged_key, msg, sig in pairs_from_log(text):
             key = a.pubkey or logged_key
@@ -72,6 +76,11 @@ def main():
             ok = verify(key, msg, sig)
             good, bad = good + ok, bad + (not ok)
             print(f"{'VALID  ' if ok else 'INVALID'}   {msg}")
+            if a.tamper:
+                # Keep the original actual telemetry and signature; change its bytes.
+                rejected = not verify(key, msg + " ", sig)
+                print("MODIFIED message rejected: " + ("PASS" if rejected else "FAIL"))
+                if not rejected: bad += 1
         print(f"{good} valid, {bad} invalid")
         sys.exit(1 if bad or not good else 0)
 
@@ -79,6 +88,10 @@ def main():
         p.error("use --log FILE, or all of --pubkey, --msg and --sig")
     ok = verify(a.pubkey, a.msg, a.sig)
     print("VALID" if ok else "INVALID")
+    if a.tamper:
+        rejected = not verify(a.pubkey, a.msg + " ", a.sig)
+        print("MODIFIED message rejected: " + ("PASS" if rejected else "FAIL"))
+        ok = ok and rejected
     sys.exit(0 if ok else 1)
 
 

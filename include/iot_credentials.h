@@ -5,8 +5,8 @@
 #ifndef EVE_ENABLE_MQTT
 #define EVE_ENABLE_MQTT 0
 #endif
-// Keep the reliability setup usable without provisioning or changing its local
-// secrets file. MQTT always uses main's NVS provisioning and no file credentials.
+// The legacy local-file fallback is gated for compatibility with old checkouts.
+// Both supported builds disable it explicitly; cloud builds always use NVS.
 #if !EVE_ENABLE_MQTT && !defined(EVE_NO_LOCAL_SECRETS) && __has_include("secrets.h")
 #include "secrets.h"
 #endif
@@ -26,7 +26,7 @@ struct Creds {
   uint16_t mqttPort = DEFAULT_MQTT_PORT;
   bool valid() const {
 #if EVE_ENABLE_MQTT
-    return wifiSsid.length() && mqttHost.length() && mqttUser.length();
+    return wifiSsid.length() && mqttHost.length() && mqttUser.length() && mqttPass.length() && mqttPort == 8883;
 #else
     return wifiSsid.length() && serverUrl.length();
 #endif
@@ -104,16 +104,16 @@ void loadCreds() {
   creds.wifiSsid = p.getString("wifi_ssid", fallback ? WIFI_SSID : "");
   creds.wifiPass = p.getString("wifi_pass", fallback ? WIFI_PASSWORD : "");
   creds.serverUrl = p.getString("server_url", SERVER_URL);
-  creds.mqttHost = p.getString("mqtt_host", "");
+  creds.mqttHost = p.getString("mqtt_host", DEFAULT_MQTT_HOST);
   creds.mqttPort = p.getUShort("mqtt_port", DEFAULT_MQTT_PORT);
   creds.mqttUser = p.getString("mqtt_user", "");
   creds.mqttPass = p.getString("mqtt_pass", "");
   p.end();
 }
 
-void saveCreds() {
+bool saveCreds() {
   Preferences p;
-  p.begin(NVS_CREDS, false);
+  if (!p.begin(NVS_CREDS, false)) return false;
   p.putString("wifi_ssid", creds.wifiSsid);
   p.putString("wifi_pass", creds.wifiPass);
   p.putString("server_url", creds.serverUrl);
@@ -121,7 +121,12 @@ void saveCreds() {
   p.putUShort("mqtt_port", creds.mqttPort);
   p.putString("mqtt_user", creds.mqttUser);
   p.putString("mqtt_pass", creds.mqttPass);
+  const bool saved = p.getString("wifi_ssid") == creds.wifiSsid && p.getString("wifi_pass") == creds.wifiPass &&
+                     p.getString("mqtt_host") == creds.mqttHost && p.getString("mqtt_user") == creds.mqttUser &&
+                     p.getString("mqtt_pass") == creds.mqttPass && p.getUShort("mqtt_port") == creds.mqttPort &&
+                     p.getString("server_url") == creds.serverUrl;
   p.end();
+  return saved;
 }
 
 void forgetCreds() {
@@ -142,8 +147,12 @@ void runProvisioning() {
 #if EVE_ENABLE_MQTT
   creds.mqttHost = promptLine("Broker host (no mqtts://)", creds.mqttHost, false);
   String port = promptLine("Broker TLS port", String(creds.mqttPort), false);
-  creds.mqttPort = (uint16_t)port.toInt() ? (uint16_t)port.toInt() : DEFAULT_MQTT_PORT;
-  creds.mqttUser = promptLine("MQTT username (this device's own credential)", creds.mqttUser, false);
+  if (port != "8883" || creds.mqttHost.indexOf(":") >= 0 || creds.mqttHost.indexOf("/") >= 0 || !creds.mqttHost.length()) {
+    Serial.println("Use a DNS hostname without a scheme and TLS port 8883. Nothing saved.");
+    return;
+  }
+  creds.mqttPort = DEFAULT_MQTT_PORT;
+  creds.mqttUser = promptLine("MQTT username (this device's own credential)", creds.mqttUser, true);
   creds.mqttPass = promptLine("MQTT password", creds.mqttPass, true);
 #else
   creds.serverUrl = promptLine("HTTP receiver URL (http://host:port/api/readings)", creds.serverUrl, false);
@@ -152,8 +161,11 @@ void runProvisioning() {
     return;
   }
 #endif
-  saveCreds();
-  Serial.println("Saved to NVS. Restarting...");
+  if (!creds.valid() || !saveCreds()) {
+    Serial.println("Credentials incomplete or NVS write failed. Nothing confirmed; please provision again.");
+    return;
+  }
+  Serial.println("Saved and read back from NVS. Restarting...");
   delay(500);
   ESP.restart();
 }

@@ -1,9 +1,9 @@
 #pragma once
 
-// OPTIONAL legacy local HTTP configuration. NVS Serial PROVISION is preferred.
-// Copy to include/secrets.h only to retain the reliability-test setup.
-// Ignored by the MQTT build; NVS credentials override these Wi-Fi values.
-// secrets.h is in .gitignore so passwords never get committed.
+// Historical local-file template only. Both supported PlatformIO environments
+// define EVE_NO_LOCAL_SECRETS and ignore include/secrets.h. Use private Serial
+// PROVISION to store Wi-Fi/MQTT credentials in Preferences/NVS instead.
+// An existing secrets.h is left unchanged and gitignored; never commit it.
 
 #define WIFI_SSID       "YOUR_WIFI_SSID"
 #define WIFI_PASSWORD   "YOUR_WIFI_PASSWORD"

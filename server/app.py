@@ -1,12 +1,12 @@
-# EVE server: local HTTP/Node-RED baseline with optional existing Lab 6 MQTT intake.
+# EVE server: signed EMQX MQTT/TLS intake, durable CSV receipts, and existing dashboard.
 #   pip install -r server/requirements.txt
 #   Optional settings: server/.env.example (never commit server/.env)
 #   python server/app.py
 # Dashboard:  http://localhost:5000          (add ?demo for fake data)
 #
 # Data paths
-#   Default: ESP32 --HTTP--> Node-RED (optional) --HTTP--> this server --CSV--> dashboard
-#   Opt-in EVE_TRANSPORT=mqtt: ESP32 --MQTT/TLS--> broker --MQTT/TLS--> this server
+#   Default: ESP32 --MQTT/TLS--> EMQX --MQTT/TLS--> this server --CSV--> dashboard
+#   Explicit local development EVE_TRANSPORT=http retains ESP32/Node-RED HTTP intake.
 #   The server subscribes to iot/<TEAM_ID>/telemetry and iot/<TEAM_ID>/telemetry/sig.
 #   With a trusted public key for a device (EVE_DEVICE_PUBKEYS, copied from the Serial Monitor),
 #   a reading is saved only if its ATECC608A signature is valid and its seq is newer than the
@@ -17,9 +17,10 @@
 #                     &since=<time>            only readings newer than <time>
 #   GET  /api/devices                          device IDs that have sent data
 #   POST /api/readings                         local ESP32/Node-RED uploads; disabled in MQTT
-#                                              mode unless EVE_ALLOW_HTTP_POST=1
+#                                              mode (startup rejects any HTTP bypass)
 
 import csv
+import hashlib
 import json
 import math
 import os
@@ -45,17 +46,25 @@ def load_env_file(path=os.path.join(HERE, ".env")):
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+            value = value.strip()
+            if value.startswith('"'):
+                value = json.loads(value)  # preserves quotes/backslashes in generated secret values
+            elif value.startswith("'") and value.endswith("'"):
+                value = value[1:-1]
+            os.environ.setdefault(key.strip(), value)
 
 
 load_env_file(os.environ.get("EVE_ENV_FILE", os.path.join(HERE, ".env")))
 
 # Files in server/dashboard/ are served at the site root (/, /css/..., /js/...).
 app = Flask(__name__, static_folder=os.path.join(HERE, "dashboard"), static_url_path="")
-CSV_PATH = os.environ.get("EVE_CSV_PATH", os.path.join(HERE, "readings.csv"))
+CSV_PATH = os.environ.get("EVE_CSV_PATH", os.path.join(HERE, "demo_readings.csv"))
+if not os.path.isabs(CSV_PATH):
+    CSV_PATH = os.path.join(REPO, CSV_PATH)
+ORIGINAL_CSV = os.path.realpath(os.path.join(HERE, "readings.csv"))
 HEALTH_FIELDS = ["boot_id", "sequence", "uptime_ms", "sample_age_ms",
                  "wifi_rssi", "free_heap", "queued", "dropped"]
-FIELDS = ["time", "device", "soil_raw", "soil_pct", "temp_c", "humidity"] + HEALTH_FIELDS + ["seq", "verified"]
+FIELDS = ["time", "device", "soil_raw", "soil_pct", "temp_c", "humidity"] + HEALTH_FIELDS + ["seq", "verified", "payload_sha256", "signature"]
 STORAGE_LOCK = Lock()
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")  # also keeps HTML out of the dashboard
 
@@ -65,12 +74,15 @@ MQTT_USER = os.environ.get("EVE_MQTT_USER", "")
 MQTT_PASS = os.environ.get("EVE_MQTT_PASS", "")
 TEAM_ID = os.environ.get("EVE_TEAM_ID", "T27")
 CA_FILE = os.environ.get("EVE_CA_FILE", os.path.join(REPO, "certs", "broker_root.pem"))
-# A saved broker hostname must not silently switch the merged local baseline.
-# Existing MQTT support is retained, but starting it requires explicit opt-in.
-TRANSPORT = os.environ.get("EVE_TRANSPORT", "http").lower()
+# Cloud demo is the secure default. Local HTTP development must be explicitly selected.
+TRANSPORT = os.environ.get("EVE_TRANSPORT", "mqtt").lower()
 if TRANSPORT not in ("http", "mqtt"):
     raise SystemExit("EVE_TRANSPORT must be http or mqtt")
 ALLOW_HTTP_POST = os.environ.get("EVE_ALLOW_HTTP_POST", "0" if TRANSPORT == "mqtt" else "1") == "1"
+MAX_PENDING = 128
+STATUS_LOCK = Lock()
+BROKER_CONNECTED = False
+DEVICE_STATUS = {}
 SIG_WAIT_S = 15  # how long a reading waits for its signature message
 
 
@@ -95,6 +107,8 @@ TRUSTED_PUBKEYS = parse_pubkeys(os.environ.get("EVE_DEVICE_PUBKEYS", ""))
 
 def ensure_storage():
     """Create the CSV and header even before the first sensor reading arrives."""
+    if os.path.realpath(CSV_PATH) == ORIGINAL_CSV:
+        raise RuntimeError("Original reliability CSV is read-only; use server/demo_readings.csv")
     with STORAGE_LOCK:
         if os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH):
             with open(CSV_PATH, newline="") as f:
@@ -125,23 +139,77 @@ def ensure_storage():
                 csv.DictWriter(f, fieldnames=FIELDS).writeheader()
 
 
+class DuplicateConflict(ValueError):
+    pass
+
+
+def reading_identity(row):
+    boot, sequence = row.get("boot_id"), row.get("sequence")
+    try:
+        if isinstance(sequence, bool) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", boot or ""):
+            return None
+        value = int(sequence)
+        if str(value) != str(sequence) or not 1 <= value <= 0xFFFFFFFF:
+            return None
+        return row["device"], boot, value
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def storage_ack(data, digest):
+    return f"stored:v1:{data['boot_id']}:{data['sequence']}:{digest}"
+
+
+def sync_storage_directory():
+    directory = os.open(os.path.dirname(os.path.abspath(CSV_PATH)), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def save_row(row):
+    """Atomic CSV update, serialized deduplication, and fsync before success.
+
+    The demo is a single server process. CSV itself is the durable dedup index;
+    no separate database can get out of sync with the displayed recordings.
+    """
     ensure_storage()
-    # Flask handles requests on multiple threads. Keep each append and any
-    # initial header together, and finish writing before acknowledging the ESP32.
     with STORAGE_LOCK:
-        # Use the on-disk header, including any extra columns from older logs.
-        fields = FIELDS
-        if os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH):
-            with open(CSV_PATH, newline="") as existing:
-                fields = next(csv.reader(existing))
-        with open(CSV_PATH, "a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fields)
-            if f.tell() == 0:
+        with open(CSV_PATH, newline="") as f:
+            reader = csv.DictReader(f)
+            fields, rows = reader.fieldnames, list(reader)
+        identity = reading_identity(row)
+        if identity:
+            for existing in rows:
+                if reading_identity(existing) == identity:
+                    if existing.get("payload_sha256") != row.get("payload_sha256"):
+                        raise DuplicateConflict("Same device/boot/sequence with a different payload")
+                    # A lost ACK is retried, never appended a second time. Confirm
+                    # the existing bytes are durable before issuing another ACK.
+                    with open(CSV_PATH, "a") as f:
+                        f.flush()
+                        os.fsync(f.fileno())
+                    sync_storage_directory()
+                    return False
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", newline="", delete=False,
+                                             dir=os.path.dirname(os.path.abspath(CSV_PATH))) as f:
+                temp_path = f.name
+                writer = csv.DictWriter(f, fieldnames=fields)
                 writer.writeheader()
-            writer.writerow(row)
-            f.flush()
-            os.fsync(f.fileno())
+                writer.writerows(rows)
+                writer.writerow(row)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, CSV_PATH)
+            # Persist the replacement name too (our supported demo platform is macOS/Linux).
+            sync_storage_directory()
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+        return True
 
 
 def load_rows():
@@ -181,7 +249,7 @@ def to_json(row):
 
 
 def make_row(data, verified=""):
-    row = {"time": datetime.now().isoformat(timespec="seconds")}
+    row = {"time": datetime.now().isoformat(timespec="microseconds")}
     row.update({k: data.get(k) for k in FIELDS[1:] if k != "verified"})
     # Accept main's earlier payload names without discarding their health data.
     if row.get("wifi_rssi") is None:
@@ -220,78 +288,98 @@ def verify_signature(pubkey_hex, message, sig_hex):
 # ---------------------------------------------------------------------
 
 class ReadingIntake:
-    """Pairs each telemetry message with its signature message, checks both, and saves.
+    """Verify exact telemetry bytes, persist once, then ACK over the trusted broker.
 
-    Kept free of MQTT so it can be unit-tested: feed it raw payload bytes."""
+    Replayed deliveries of an already stored, identical reading are idempotent:
+    they reissue the ACK so response loss cannot strand the ESP32's queue.
+    """
 
-    def __init__(self, pubkeys, clock=time.monotonic, log=print):
-        self.pubkeys = pubkeys
-        self.clock = clock
-        self.log = log
+    def __init__(self, pubkeys, clock=time.monotonic, log=print, acknowledge=None):
+        self.pubkeys, self.clock, self.log = pubkeys, clock, log
+        self.acknowledge = acknowledge or (lambda device, receipt: None)
         self.lock = Lock()
-        self.pending = {}  # (device, seq) -> (telemetry bytes, parsed dict, arrival time)
-        self.early_sigs = {}  # (device, seq) -> (sig hex, arrival time), if a sig beats its reading
-        self.last_seq = {}  # device -> highest seq saved
-        for r in load_rows():
-            seq = to_num(r.get("seq"))
-            if seq is not None and r.get("device"):
-                self.last_seq[r["device"]] = max(self.last_seq.get(r["device"], -1), int(seq))
+        self.pending, self.early_sigs, self.last_seq = {}, {}, {}
+        for row in load_rows():
+            seq = to_num(row.get("seq"))
+            if seq is not None and row.get("verified") == "yes":
+                self.last_seq[row["device"]] = max(self.last_seq.get(row["device"], -1), int(seq))
 
     def _expire(self):
         now = self.clock()
-        for key, (_, _, t) in list(self.pending.items()):
-            if now - t > SIG_WAIT_S:
+        for key, (_, _, at) in list(self.pending.items()):
+            if now - at > SIG_WAIT_S:
                 del self.pending[key]
                 self.log(f"REJECTED {key[0]} seq {key[1]}: no signature arrived")
-        for key, (_, t) in list(self.early_sigs.items()):
-            if now - t > SIG_WAIT_S:
+        for key, (_, at) in list(self.early_sigs.items()):
+            if now - at > SIG_WAIT_S:
                 del self.early_sigs[key]
 
-    def _accept(self, data, verified):
+    def expire(self):
+        with self.lock:
+            self._expire()
+
+    def _accept(self, data, payload, signature):
         device, seq = data["device"], data["seq"]
-        if seq <= self.last_seq.get(device, -1):
-            self.log(f"REJECTED {device} seq {seq}: replay (last saved seq {self.last_seq[device]})")
+        digest = hashlib.sha256(payload).hexdigest()
+        existing = next((r for r in load_rows() if reading_identity(r) == reading_identity(data)), None)
+        if existing:
+            if existing.get("verified") != "yes" or existing.get("payload_sha256") != digest:
+                self.log(f"REJECTED {device} seq {seq}: identity/payload conflict")
+                return False
+        elif seq <= self.last_seq.get(device, -1):
+            self.log(f"REJECTED {device} seq {seq}: replay/out-of-order")
             return False
-        save_row(make_row(data, verified))
-        self.last_seq[device] = seq
-        self.log(f"SAVED    {device} seq {seq} ({'signature valid' if verified == 'yes' else 'UNSIGNED: no trusted key'})")
+        row = make_row(data, "yes")
+        row.update(payload_sha256=digest, signature=signature)
+        saved = save_row(row)  # Any storage exception prevents ACK and counter advancement.
+        self.last_seq[device] = max(self.last_seq.get(device, -1), seq)
+        self.log(f"{'SAVED' if saved else 'DUPLICATE (not saved again)'} {device} seq {seq}: signature valid")
+        self.acknowledge(device, storage_ack(data, digest))
         return True
 
     def on_telemetry(self, payload):
+        if len(payload) > 2048:
+            return False
         try:
             data = json.loads(payload)
             device, seq = data["device"], data["seq"]
+            if (not isinstance(device, str) or not DEVICE_RE.fullmatch(device) or
+                    type(seq) is not int or not 1 <= seq <= 0xFFFFFFFF or not reading_identity(data)):
+                return False
         except (ValueError, KeyError, TypeError):
-            self.log(f"REJECTED telemetry: not the expected JSON: {payload[:80]!r}")
-            return False
-        if not isinstance(device, str) or not DEVICE_RE.fullmatch(device) or type(seq) is not int or seq < 0:
-            self.log(f"REJECTED telemetry: bad device or seq: {payload[:80]!r}")
+            self.log("REJECTED malformed telemetry")
             return False
         with self.lock:
             self._expire()
             if device not in self.pubkeys:
-                return self._accept(data, "")
+                self.log(f"REJECTED {device}: no trusted public key")
+                return False
             key = (device, seq)
+            if len(self.pending) >= MAX_PENDING and key not in self.pending:
+                return False
             self.pending[key] = (payload, data, self.clock())
             if key in self.early_sigs:
                 return self._check(key, self.early_sigs.pop(key)[0])
-            return None  # waiting for the signature
+            return None
 
     def on_signature(self, payload):
+        if len(payload) > 512:
+            return False
         try:
             msg = json.loads(payload)
-            key = (msg["device"], msg["seq"])
-            sig = msg["sig"]
-            if (not isinstance(key[0], str) or not DEVICE_RE.fullmatch(key[0]) or
-                    type(key[1]) is not int or key[1] < 0 or
+            key, sig = (msg["device"], msg["seq"]), msg["sig"]
+            if (not isinstance(key[0], str) or key[0] not in self.pubkeys or
+                    type(key[1]) is not int or not 1 <= key[1] <= 0xFFFFFFFF or
                     not isinstance(sig, str) or not re.fullmatch(r"[0-9a-fA-F]{128}", sig)):
                 return False
         except (ValueError, KeyError, TypeError):
-            self.log(f"REJECTED signature message: not the expected JSON: {payload[:80]!r}")
+            self.log("REJECTED malformed signature")
             return False
         with self.lock:
             self._expire()
             if key not in self.pending:
+                if len(self.early_sigs) >= MAX_PENDING:
+                    return False
                 self.early_sigs[key] = (sig, self.clock())
                 return None
             return self._check(key, sig)
@@ -301,49 +389,91 @@ class ReadingIntake:
         if not verify_signature(self.pubkeys[key[0]], payload, sig):
             self.log(f"REJECTED {key[0]} seq {key[1]}: INVALID signature")
             return False
-        return self._accept(data, "yes")
+        return self._accept(data, payload, sig)
+
+
+def record_device_status(topic_device, payload):
+    try:
+        data = json.loads(payload)
+        if (not DEVICE_RE.fullmatch(topic_device) or data.get("device") != topic_device or
+                type(data.get("online")) is not bool):
+            return False
+    except (ValueError, TypeError, AttributeError):
+        return False
+    with STATUS_LOCK:
+        DEVICE_STATUS[topic_device] = {"online": data["online"], "boot_id": data.get("boot_id"),
+                                       "received_at": datetime.now().isoformat(timespec="seconds")}
+    return True
+
+
+def validate_mqtt_config():
+    if not MQTT_HOST or ":" in MQTT_HOST or "/" in MQTT_HOST:
+        raise SystemExit("Set EVE_MQTT_HOST to the deployment DNS hostname, without a URL scheme")
+    if MQTT_PORT != 8883:
+        raise SystemExit("This demo requires MQTT/TLS port 8883")
+    if not MQTT_USER or not MQTT_PASS or MQTT_PASS == "change-me":
+        raise SystemExit("Configure the server's separate MQTT credentials in the ignored server/.env")
+    if not TRUSTED_PUBKEYS:
+        raise SystemExit("Set EVE_DEVICE_PUBKEYS from the board's trusted Serial public key; unsigned intake is forbidden")
+    if not os.path.isfile(CA_FILE):
+        raise SystemExit("Broker CA file is missing")
+    if ALLOW_HTTP_POST:
+        raise SystemExit("Disable HTTP uploads in MQTT demo mode to prevent bypassing signature checks")
 
 
 def start_mqtt(intake):
-    """Connects to the broker over TLS (verifying its certificate) and feeds messages to intake."""
+    """Existing bridge runs inside Flask's process, so no extra service/paid host is needed."""
     import paho.mqtt.client as mqtt
+    import ssl
 
-    topic_tel = f"iot/{TEAM_ID}/telemetry"
-    topic_sig = f"iot/{TEAM_ID}/telemetry/sig"
-    topic_pub = f"iot/{TEAM_ID}/pubkey"
-    client_id = f"eve-server-{TEAM_ID}-{os.getpid()}"
-    try:
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
-    except AttributeError:  # paho-mqtt 1.x
-        client = mqtt.Client(client_id=client_id)
+    validate_mqtt_config()
+    prefix = f"iot/{TEAM_ID}"
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"eve-server-{TEAM_ID}-{os.getpid()}")
     client.username_pw_set(MQTT_USER, MQTT_PASS)
-    client.tls_set(ca_certs=CA_FILE)  # verifies the broker's certificate chain and host name
+    client.tls_set_context(ssl.create_default_context(cafile=CA_FILE))
+    client.will_set(prefix + "/server/status", '{"online":false}', qos=1, retain=True)
 
-    def on_connect(client, userdata, *args):
-        rc = args[1]
-        if getattr(rc, "is_failure", rc != 0):
-            print(f"MQTT: broker refused the connection: {rc}", flush=True)
+    def acknowledge(device, receipt):
+        result = client.publish(prefix + "/ack/" + device, receipt, qos=1, retain=False)
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            print("ACK publish failed; device will retry and the CSV will deduplicate", flush=True)
+
+    intake.acknowledge = acknowledge
+
+    def on_connect(client, userdata, flags, reason_code, properties):
+        global BROKER_CONNECTED
+        with STATUS_LOCK:
+            BROKER_CONNECTED = not reason_code.is_failure
+        if reason_code.is_failure:
+            print(f"MQTT connection rejected: {reason_code}", flush=True)
             return
-        print(f"MQTT: connected to {MQTT_HOST}:{MQTT_PORT} over TLS; subscribing to {topic_tel}, {topic_sig}", flush=True)
-        client.subscribe([(topic_tel, 0), (topic_sig, 0), (topic_pub, 0)])
+        client.subscribe([(prefix + "/telemetry", 1), (prefix + "/telemetry/sig", 1),
+                          (prefix + "/status/+", 1), (prefix + "/pubkey", 1)])
+        client.publish(prefix + "/server/status", '{"online":true}', qos=1, retain=True)
+        print("MQTT connected over verified TLS; listening for signed telemetry", flush=True)
+
+    def on_disconnect(client, userdata, flags, reason_code, properties):
+        global BROKER_CONNECTED
+        with STATUS_LOCK:
+            BROKER_CONNECTED = False
+        print("MQTT disconnected; automatic reconnect enabled", flush=True)
 
     def on_message(client, userdata, msg):
-        if msg.topic == topic_tel:
-            intake.on_telemetry(msg.payload)
-        elif msg.topic == topic_sig:
-            intake.on_signature(msg.payload)
-        elif msg.topic == topic_pub:
-            # Never trust a key that arrives over the broker: only compare it with the trusted one.
-            key = msg.payload.decode(errors="replace").strip().lower()
-            trusted = key in TRUSTED_PUBKEYS.values()
-            print(f"MQTT: broker has public key {key[:16]}... "
-                  f"({'matches a trusted key' if trusted else 'NOT in EVE_DEVICE_PUBKEYS'})", flush=True)
+        try:
+            if msg.topic == prefix + "/telemetry":
+                intake.on_telemetry(msg.payload)
+            elif msg.topic == prefix + "/telemetry/sig":
+                intake.on_signature(msg.payload)
+            elif msg.topic.startswith(prefix + "/status/"):
+                record_device_status(msg.topic.rsplit("/", 1)[-1], msg.payload)
+            # Broker-published public keys are never enrolled automatically.
+        except (OSError, DuplicateConflict) as error:
+            print(f"Storage/identity error ({type(error).__name__}); no ACK issued", flush=True)
 
-    client.on_connect = on_connect
-    client.on_message = on_message
+    client.on_connect, client.on_disconnect, client.on_message = on_connect, on_disconnect, on_message
     client.reconnect_delay_set(min_delay=1, max_delay=30)
-    client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=60)
-    client.loop_start()  # background thread; reconnects on its own
+    client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
+    client.loop_start()
     return client
 
 
@@ -358,15 +488,21 @@ def dashboard():
 
 @app.post("/api/readings")
 def add_reading():
-    if not ALLOW_HTTP_POST:
+    if TRANSPORT == "mqtt" or not ALLOW_HTTP_POST:
         return "HTTP uploads are disabled: readings come from the MQTT broker", 403
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return "Expected a JSON object", 400
     if not isinstance(data.get("device"), str) or not DEVICE_RE.fullmatch(data["device"]):
         return "Expected a device ID of letters, digits, '-' or '_'", 400
+    if ("boot_id" in data or "sequence" in data) and not reading_identity(data):
+        return "Expected valid boot_id and positive integer sequence", 400
     row = make_row(data)
-    save_row(row)
+    row["payload_sha256"] = hashlib.sha256(request.get_data()).hexdigest()
+    try:
+        save_row(row)
+    except DuplicateConflict:
+        return "Conflicting reading identity", 409
     print(f"Saved reading to {CSV_PATH}: {row}", flush=True)
     return "OK"
 
@@ -386,26 +522,26 @@ def get_readings():
 
 @app.get("/api/devices")
 def get_devices():
-    return jsonify(sorted({r["device"] for r in load_rows() if r.get("device")}))
+    with STATUS_LOCK:
+        devices = set(DEVICE_STATUS)
+    return jsonify(sorted(devices | {r["device"] for r in load_rows() if r.get("device")}))
+
+
+@app.get("/api/status")
+def get_status():
+    with STATUS_LOCK:
+        return jsonify(transport=TRANSPORT, mqtt_connected=BROKER_CONNECTED,
+                       devices=dict(DEVICE_STATUS))
 
 
 if __name__ == "__main__":
+    if TRANSPORT == "mqtt":
+        validate_mqtt_config()
     ensure_storage()
     print(f"Readings are saved to {CSV_PATH}", flush=True)
     if TRANSPORT == "mqtt":
-        if not MQTT_HOST:
-            raise SystemExit("EVE_TRANSPORT=mqtt requires EVE_MQTT_HOST")
-        if not os.path.exists(CA_FILE):
-            raise SystemExit(f"Broker root CA not found: {CA_FILE}")
-        if not TRUSTED_PUBKEYS:
-            print("WARNING: EVE_DEVICE_PUBKEYS is empty, so signatures are NOT checked. "
-                  "Copy the public key from the Serial Monitor into server/.env.", flush=True)
-        else:
-            print(f"Checking signatures for: {', '.join(TRUSTED_PUBKEYS)}", flush=True)
         start_mqtt(ReadingIntake(TRUSTED_PUBKEYS))
     else:
-        print("Local HTTP/Node-RED baseline: no broker connection (EVE_TRANSPORT=http).", flush=True)
-    print(f"HTTP POST /api/readings is {'ENABLED' if ALLOW_HTTP_POST else 'disabled'}", flush=True)
-    # LAN access preserves direct ESP32 HTTP uploads. MQTT keeps main's loopback default.
+        print("Explicit local HTTP development mode (no cloud connection)", flush=True)
     default_host = "0.0.0.0" if TRANSPORT == "http" else "127.0.0.1"
-    app.run(host=os.environ.get("EVE_HTTP_HOST", default_host), port=5000)
+    app.run(host=os.environ.get("EVE_HTTP_HOST", default_host), port=5000, use_reloader=False)

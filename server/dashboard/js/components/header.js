@@ -33,6 +33,14 @@ export function renderStatus() {
     text = "Can't reach server"; mode = "offline";
     notice = { title: "Can't reach the server",
       sub: "Is server/app.py still running? The dashboard will reconnect on its own." };
+  } else if (!isDemo && state.connection?.transport === "mqtt" && !state.connection.mqtt_connected) {
+    text = "Cloud broker disconnected"; mode = "offline";
+    notice = { title: "Backend lost its cloud connection",
+      sub: "The board retains unacknowledged readings. Check the server terminal; it reconnects automatically." };
+  } else if (!isDemo && state.connection?.devices?.[state.device]?.online === false) {
+    text = "Device offline (Last Will)"; mode = "stale";
+    notice = { title: `${state.device} disconnected from the cloud`,
+      sub: "The broker reported the device offline. Check USB power and Wi-Fi; local alerts work while powered." };
   } else if (!last) {
     text = "Waiting for data..."; mode = "stale";
     notice = { title: `No readings from ${state.device} yet`,

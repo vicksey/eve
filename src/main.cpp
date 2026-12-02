@@ -2,6 +2,8 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <DHT.h>
+#include <atomic>
+#include "iot_delivery.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 #include "iot_common.h"
@@ -9,8 +11,11 @@
 #include "iot_credentials.h"
 #include "iot_network.h"
 #include "iot_secure_element.h"
+char bootId[17];
 #if EVE_ENABLE_MQTT
 #include "iot_mqtt.h"
+#else
+String localInflightBody;
 #endif
 
 // EVE: Environmental Vitality Engine
@@ -63,25 +68,45 @@ struct PendingReading {
 
 // One day of 30-second samples. RAM survives network outages, but not resets.
 constexpr size_t QUEUE_CAPACITY = 24 * 60 * 60 / (SEND_INTERVAL_MS / 1000);
-PendingReading pending[QUEUE_CAPACITY];
-size_t queueHead = 0;
-size_t queueCount = 0;
-uint32_t sequence = 0;
-uint32_t dropped = 0;
-char bootId[17];
+ReliableQueue<PendingReading, QUEUE_CAPACITY> pending;
+portMUX_TYPE queueMux = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t sensorHandle = nullptr;
+std::atomic<uint32_t> sequence{0}, dropped{0};
+
+size_t queuedCount() {
+  portENTER_CRITICAL(&queueMux);
+  const size_t count = pending.size();
+  portEXIT_CRITICAL(&queueMux);
+  return count;
+}
+
+bool peekReading(PendingReading& sample) {
+  portENTER_CRITICAL(&queueMux);
+  const bool found = pending.peek(sample);
+  portEXIT_CRITICAL(&queueMux);
+  return found;
+}
+
+bool confirmReading(uint32_t sampleSequence) {
+  portENTER_CRITICAL(&queueMux);
+  const bool removed = pending.confirm(sampleSequence);
+  portEXIT_CRITICAL(&queueMux);
+  return removed;
+}
 
 void queueReading() {
-  if (queueCount == QUEUE_CAPACITY) {
-    queueHead = (queueHead + 1) % QUEUE_CAPACITY;
-    --queueCount;
-    ++dropped;
-    Serial.println("Upload buffer full: oldest sample dropped.");
-  }
-  pending[(queueHead + queueCount) % QUEUE_CAPACITY] = {latest, latestReadMs, ++sequence};
+  const uint32_t sampleSequence = ++sequence;
 #if EVE_ENABLE_MQTT
   nextSeq();  // Persistent replay counter = bootReplayBase + per-boot sequence.
 #endif
-  ++queueCount;
+  const PendingReading sample = {latest, latestReadMs, sampleSequence};
+  portENTER_CRITICAL(&queueMux);
+  const bool accepted = pending.push(sample);
+  portEXIT_CRITICAL(&queueMux);
+  if (!accepted) {
+    ++dropped;
+    Serial.println("Upload buffer full: new sample dropped; unacknowledged samples retained.");
+  }
 }
 
 // Average of SOIL_SAMPLES analog reads (0-4095).
@@ -142,15 +167,18 @@ int sendReading(const PendingReading& sample) {
                 ",\"sample_age_ms\":" + uint32_t(millis() - sample.uptimeMs) +
                 ",\"wifi_rssi\":" + WiFi.RSSI() +
                 ",\"free_heap\":" + ESP.getFreeHeap() +
-                ",\"queued\":" + queueCount +
-                ",\"dropped\":" + dropped + "}";
+                ",\"queued\":" + queuedCount() +
+                ",\"dropped\":" + dropped.load() + "}";
 
 #if EVE_ENABLE_MQTT
   body.remove(body.length() - 1);
   const uint32_t replaySeq = bootReplayBase + sample.sequence;
   body += String(",\"seq\":") + replaySeq + "}";
-  return publishBufferedReading(body, replaySeq) ? 200 : -1;
+  if (!inflightBody.length() && !prepareInflight(body, sample.sequence)) return -1;
+  return publishInflight(replaySeq) ? 202 : -1;  // Queued at broker, NOT stored yet.
 #else
+  if (!localInflightBody.length()) localInflightBody = body;
+  else body = localInflightBody;
   HTTPClient http;
   http.setConnectTimeout(1000);
   http.setTimeout(1500);
@@ -191,11 +219,14 @@ void printStatus() {
                 DEVICE_ID, bootId, (unsigned long)(millis() / 1000), ESP.getFreeHeap());
   Serial.printf("Wi-Fi %s; configured %s; sequence %lu; queued %u; dropped %lu\n",
                 WiFi.isConnected() ? "connected" : "offline", creds.valid() ? "yes" : "no",
-                (unsigned long)sequence, (unsigned)queueCount, (unsigned long)dropped);
+                (unsigned long)sequence.load(), (unsigned)queuedCount(), (unsigned long)dropped.load());
 #if EVE_ENABLE_MQTT
   Serial.printf("MQTT state %d %s; CA %s; signing %s; replay seq %lu\n", mqtt.state(),
                 mqttStateText(mqtt.state()), useWrongCa ? WRONG_CA_NAME : BROKER_ROOT_CA_NAME,
                 eccSigning ? "ATECC608A" : "off", (unsigned long)seq);
+  Serial.printf("NVS replay reservation %s; TLS clock %s; waiting for backend ACK: %lu\n",
+                replayCounterReady ? "OK" : "FAILED", time(nullptr) > 1700000000 ? "ready" : "waiting",
+                (unsigned long)inflightSequence);
 #else
   Serial.println("Transport: local HTTP/Node-RED (no cloud connection)");
 #endif
@@ -212,7 +243,11 @@ void handleCommand(const String& raw) {
     ESP.restart();
   } else if (cmd == "PROVISION") {
     if (creds.valid()) Serial.println("Press EN, then type PROVISION within 3 seconds.");
-    else runProvisioning();
+    else {
+      if (sensorHandle) vTaskSuspend(sensorHandle);
+      runProvisioning();
+      if (sensorHandle) vTaskResume(sensorHandle);  // failed provisioning resumes local monitoring
+    }
 #if EVE_ENABLE_MQTT
   } else if (cmd == "PUBKEY") Serial.println(eccSigning ? pubKeyHex : "No public key");
   else if (cmd == "CA WRONG") switchCa(true);
@@ -226,6 +261,8 @@ void handleCommand(const String& raw) {
 #endif
   );
 }
+
+void sensorTask(void* argument);
 
 void setup() {
   // Disable brownout resets before initializing peripherals or Wi-Fi.
@@ -278,18 +315,19 @@ void setup() {
   latest = readSensors();
   latestReadMs = millis();
   if (creds.valid()) queueReading();
+  // Keep DHT/soil/OLED/LED and 30 s generation independent of TLS or HTTP delays.
+  if (xTaskCreatePinnedToCore(sensorTask, "eve-sensors", 4096, nullptr, 2, &sensorHandle, 1) != pdPASS) {
+    Serial.println("Cannot start sensor task; restarting rather than silently losing monitoring.");
+    delay(1000);
+    ESP.restart();
+  }
 }
 
-void loop() {
-  static uint32_t lastRead = 0;
-  static uint32_t lastSend = millis();
-  static uint32_t lastUpload = millis() - UPLOAD_RETRY_MS;
-  static uint32_t uploadInterval = UPLOAD_RETRY_MS;
-
-  String line;
-  if (readSerialLine(line)) handleCommand(line);
-
-  if (iotEvery(READ_INTERVAL_MS, lastRead)) {
+void sensorTask(void* argument) {
+  TickType_t wake = xTaskGetTickCount();
+  uint32_t lastSend = millis();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(READ_INTERVAL_MS));
     latest = readSensors();
     latestReadMs = millis();
     String alert = checkAlerts(latest);
@@ -304,35 +342,56 @@ void loop() {
                     "Temp: " + fmtValue(latest.tempC, " C"),
                     "Hum:  " + fmtValue(latest.humidity, "%"),
                     alert.length() ? alert : String(WiFi.isConnected() ? "OK  WiFi" : "OK  no WiFi"));
-  }
 
-  if (creds.valid() && iotEvery(SEND_INTERVAL_MS, lastSend)) {
-    queueReading();
-    Serial.printf("Sample %lu queued; pending=%u dropped=%lu\n",
-                  (unsigned long)sequence, (unsigned)queueCount, (unsigned long)dropped);
+    if (creds.valid() && iotEvery(SEND_INTERVAL_MS, lastSend)) {
+      queueReading();
+      Serial.printf("Sample %lu queued; pending=%u dropped=%lu\n",
+                  (unsigned long)sequence.load(), (unsigned)queuedCount(), (unsigned long)dropped.load());
+    }
   }
+}
+
+void loop() {
+  static uint32_t lastUpload = millis() - UPLOAD_RETRY_MS;
+  static uint32_t uploadInterval = UPLOAD_RETRY_MS;
+  String line;
+  if (readSerialLine(line)) handleCommand(line);
 
   bool transportReady = creds.valid() &&
       iotEnsureWiFi(creds.wifiSsid.c_str(), creds.wifiPass.c_str());
 #if EVE_ENABLE_MQTT
+  static bool ntpStarted = false;
+  if (transportReady && !ntpStarted) {
+    configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+    ntpStarted = true;
+    Serial.println("Waiting for SNTP time before certificate validation (sampling continues).");
+  }
   static uint32_t lastMqttTry = millis() - UPLOAD_RETRY_MS;
-  if (transportReady && !mqtt.connected() && iotEvery(UPLOAD_RETRY_MS, lastMqttTry)) {
+  if (transportReady && time(nullptr) > 1700000000 && !mqtt.connected() &&
+      iotEvery(UPLOAD_RETRY_MS, lastMqttTry)) {
     connectMqtt();
     lastMqttTry = millis();
   }
   if (mqtt.connected()) mqtt.loop();
-  transportReady = transportReady && mqtt.connected();
+  if (receipt.confirmed() && inflightSequence && confirmReading(inflightSequence)) {
+    resetInflight();
+    uploadInterval = 100;
+    lastUpload = millis();
+  }
+  transportReady = transportReady && mqtt.connected() && eccSigning && replayCounterReady;
 #endif
-  if (transportReady && queueCount > 0 &&
-      iotEvery(uploadInterval, lastUpload)) {
-    const int code = sendReading(pending[queueHead]);
+  PendingReading sample;
+  if (transportReady && peekReading(sample) && iotEvery(uploadInterval, lastUpload)) {
+    const int code = sendReading(sample);
+#if EVE_ENABLE_MQTT
+    uploadInterval = UPLOAD_RETRY_MS;  // Retry immutable bytes until a storage ACK arrives.
+#else
     if (code >= 200 && code < 300) {
-      queueHead = (queueHead + 1) % QUEUE_CAPACITY;
-      --queueCount;
-      uploadInterval = 100;  // Drain the backlog while still running the sensor loop.
-    } else {
-      uploadInterval = UPLOAD_RETRY_MS;
-    }
+      confirmReading(sample.sequence);
+      localInflightBody = "";
+      uploadInterval = 100;
+    } else uploadInterval = UPLOAD_RETRY_MS;
+#endif
     lastUpload = millis();
   }
   delay(1);
