@@ -36,7 +36,20 @@ export function renderAlerts() {
   $("bannerText").textContent = `${state.device}: ${messages.join(" · ")}`;
   $("bellBadge").hidden = !alerting;
 
-  $("alertLog").innerHTML = log.length
-    ? log.map((a) => `<li><time>${fmtTime(a.time)}</time><span>${a.device}: ${a.message}</span></li>`).join("")
-    : `<li class="empty">No alerts yet.</li>`;
+  // Built with textContent, not innerHTML: device names come from the network,
+  // so they must never be able to inject HTML or script into the page.
+  const list = $("alertLog");
+  if (!log.length) {
+    list.innerHTML = `<li class="empty">No alerts yet.</li>`;
+    return;
+  }
+  list.replaceChildren(...log.map((a) => {
+    const li = document.createElement("li");
+    const time = document.createElement("time");
+    time.textContent = fmtTime(a.time);
+    const text = document.createElement("span");
+    text.textContent = `${a.device}: ${a.message}`;
+    li.append(time, text);
+    return li;
+  }));
 }

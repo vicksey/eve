@@ -6,3 +6,7 @@
 include/secrets.h
 server/readings.csv
 __pycache__/
+server/.env
+*.log
+serial.txt
+nvs.bin

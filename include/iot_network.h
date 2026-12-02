@@ -1,17 +1,20 @@
 #pragma once
 #include <Arduino.h>
 #include <WiFi.h>
-#include "secrets.h"
 
-inline bool iotConnectWiFi(uint32_t timeoutMs = 15000) {
-  if (strlen(WIFI_SSID) == 0) {
-    Serial.println("WiFi SSID is empty. Edit include/secrets.h first.");
+// EVE: the Wi-Fi name and password now come from NVS (typed once with PROVISION),
+// not from a header file, so they never end up in the source code or in Git.
+
+inline bool iotConnectWiFi(const char* ssid, const char* password, uint32_t timeoutMs = 15000) {
+  if (ssid == nullptr || strlen(ssid) == 0) {
+    Serial.println("Wi-Fi: no SSID stored. Type PROVISION within 3 s of boot.");
     return false;
   }
 
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Connecting to WiFi");
+  WiFi.begin(ssid, password);
+  Serial.print("Wi-Fi: connecting to ");
+  Serial.print(ssid);
   const uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
     delay(250);
@@ -20,18 +23,18 @@ inline bool iotConnectWiFi(uint32_t timeoutMs = 15000) {
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Connected. IP: ");
+    Serial.print("Wi-Fi: connected, IP ");
     Serial.println(WiFi.localIP());
     return true;
   }
-  Serial.println("WiFi connection failed.");
+  Serial.println("Wi-Fi: connection failed (2.4 GHz WPA2-Personal only; eduroam won't work).");
   return false;
 }
 
-// EVE: call before each upload. Reconnects if Wi-Fi dropped, so the device
+// Call before using the network. Reconnects if Wi-Fi dropped, so the device
 // keeps going on its own during the 72-hour unattended run.
-inline bool iotEnsureWiFi() {
+inline bool iotEnsureWiFi(const char* ssid, const char* password) {
   if (WiFi.status() == WL_CONNECTED) return true;
-  Serial.println("WiFi lost. Reconnecting...");
-  return iotConnectWiFi(5000);
+  Serial.println("Wi-Fi: lost. Reconnecting...");
+  return iotConnectWiFi(ssid, password, 5000);
 }
