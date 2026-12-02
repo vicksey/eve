@@ -1,6 +1,8 @@
 # How to talk to our device (Lab 6 one-page sheet)
 
-No passwords on this sheet.
+No passwords on this sheet. This sheet documents main's retained, optional Lab 6
+MQTT transport (`esp32dev-mqtt`). The merged default is local HTTP/Node-RED;
+see README.md. The cloud path has not yet been reliability-qualified.
 
 **Team and device:** CS 147 Group 27, team ID `T27` (check `include/eve_config.h`). EVE plant monitor:
 soil moisture (capacitive sensor, GPIO35), temperature and humidity (DHT11, GPIO27), red alert LED
@@ -48,4 +50,5 @@ pins exposed, Qwiic I²C port with the ATECC608A.
 2. Use the unauthenticated Serial console to `FORGET` or re-`PROVISION` the board onto your own broker.
 3. Flash your own firmware over USB (no secure boot).
 4. With a broker credential that can publish to `iot/T27/#`: replay or forge readings. Our server
-   should reject them (`tools/attack_demo.py`), but readings are lost if the broker is down.
+   should reject them (`tools/attack_demo.py`), the shared RAM queue buffers 2,880 samples while offline, but resets lose queued samples
+   and a QoS 0 publish does not confirm server storage.

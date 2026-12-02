@@ -1,11 +1,12 @@
-# EVE server: gets readings from the cloud MQTT broker (Lab 6) and serves the dashboard.
+# EVE server: local HTTP/Node-RED baseline with optional existing Lab 6 MQTT intake.
 #   pip install -r server/requirements.txt
-#   cp server/.env.example server/.env      # then fill in the broker settings (never commit .env)
+#   Optional settings: server/.env.example (never commit server/.env)
 #   python server/app.py
 # Dashboard:  http://localhost:5000          (add ?demo for fake data)
 #
-# Data path
-#   ESP32 --MQTT over TLS--> cloud broker --MQTT over TLS--> this server --CSV--> dashboard
+# Data paths
+#   Default: ESP32 --HTTP--> Node-RED (optional) --HTTP--> this server --CSV--> dashboard
+#   Opt-in EVE_TRANSPORT=mqtt: ESP32 --MQTT/TLS--> broker --MQTT/TLS--> this server
 #   The server subscribes to iot/<TEAM_ID>/telemetry and iot/<TEAM_ID>/telemetry/sig.
 #   With a trusted public key for a device (EVE_DEVICE_PUBKEYS, copied from the Serial Monitor),
 #   a reading is saved only if its ATECC608A signature is valid and its seq is newer than the
@@ -15,8 +16,8 @@
 #   GET  /api/readings?device=eve-1&limit=90   latest readings, oldest first
 #                     &since=<time>            only readings newer than <time>
 #   GET  /api/devices                          device IDs that have sent data
-#   POST /api/readings                         dev/testing only (fake_esp32.py); disabled when the
-#                                              broker is configured, unless EVE_ALLOW_HTTP_POST=1
+#   POST /api/readings                         local ESP32/Node-RED uploads; disabled in MQTT
+#                                              mode unless EVE_ALLOW_HTTP_POST=1
 
 import csv
 import json
@@ -24,6 +25,7 @@ import math
 import os
 import re
 import time
+import tempfile
 from datetime import datetime
 from threading import Lock
 
@@ -46,12 +48,14 @@ def load_env_file(path=os.path.join(HERE, ".env")):
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-load_env_file()
+load_env_file(os.environ.get("EVE_ENV_FILE", os.path.join(HERE, ".env")))
 
 # Files in server/dashboard/ are served at the site root (/, /css/..., /js/...).
 app = Flask(__name__, static_folder=os.path.join(HERE, "dashboard"), static_url_path="")
-CSV_PATH = os.path.join(HERE, "readings.csv")
-FIELDS = ["time", "device", "soil_raw", "soil_pct", "temp_c", "humidity", "seq", "verified"]
+CSV_PATH = os.environ.get("EVE_CSV_PATH", os.path.join(HERE, "readings.csv"))
+HEALTH_FIELDS = ["boot_id", "sequence", "uptime_ms", "sample_age_ms",
+                 "wifi_rssi", "free_heap", "queued", "dropped"]
+FIELDS = ["time", "device", "soil_raw", "soil_pct", "temp_c", "humidity"] + HEALTH_FIELDS + ["seq", "verified"]
 STORAGE_LOCK = Lock()
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")  # also keeps HTML out of the dashboard
 
@@ -61,7 +65,12 @@ MQTT_USER = os.environ.get("EVE_MQTT_USER", "")
 MQTT_PASS = os.environ.get("EVE_MQTT_PASS", "")
 TEAM_ID = os.environ.get("EVE_TEAM_ID", "T27")
 CA_FILE = os.environ.get("EVE_CA_FILE", os.path.join(REPO, "certs", "broker_root.pem"))
-ALLOW_HTTP_POST = os.environ.get("EVE_ALLOW_HTTP_POST", "0" if MQTT_HOST else "1") == "1"
+# A saved broker hostname must not silently switch the merged local baseline.
+# Existing MQTT support is retained, but starting it requires explicit opt-in.
+TRANSPORT = os.environ.get("EVE_TRANSPORT", "http").lower()
+if TRANSPORT not in ("http", "mqtt"):
+    raise SystemExit("EVE_TRANSPORT must be http or mqtt")
+ALLOW_HTTP_POST = os.environ.get("EVE_ALLOW_HTTP_POST", "0" if TRANSPORT == "mqtt" else "1") == "1"
 SIG_WAIT_S = 15  # how long a reading waits for its signature message
 
 
@@ -71,7 +80,7 @@ def parse_pubkeys(text):
     for part in filter(None, (p.strip() for p in text.split(","))):
         device, _, key = part.partition("=")
         key = key.strip().lower()
-        if not DEVICE_RE.match(device.strip()) or not re.fullmatch(r"[0-9a-f]{128}", key):
+        if not DEVICE_RE.fullmatch(device.strip()) or not re.fullmatch(r"[0-9a-f]{128}", key):
             raise SystemExit(f"EVE_DEVICE_PUBKEYS: can't read '{part[:40]}...' (want device=<128 hex>)")
         keys[device.strip()] = key
     return keys
@@ -85,19 +94,31 @@ TRUSTED_PUBKEYS = parse_pubkeys(os.environ.get("EVE_DEVICE_PUBKEYS", ""))
 # ---------------------------------------------------------------------
 
 def ensure_storage():
-    """Create the CSV and header before the first reading arrives.
-    An older CSV (without seq/verified columns) is rewritten with the new header, keeping its rows."""
+    """Create the CSV and header even before the first sensor reading arrives."""
     with STORAGE_LOCK:
-        if os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH) > 0:
+        if os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH):
             with open(CSV_PATH, newline="") as f:
                 reader = csv.DictReader(f)
-                if reader.fieldnames == FIELDS:
+                if reader.fieldnames and set(FIELDS).issubset(reader.fieldnames):
                     return
-                rows = list(reader)
-            with open(CSV_PATH, "w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
-                writer.writeheader()
-                writer.writerows(rows)
+                old_rows = list(reader)
+                fields = list(dict.fromkeys(FIELDS + (reader.fieldnames or [])))
+            # Preserve old recordings when adding reliability columns. Replace
+            # atomically so interruption cannot leave a half-rewritten CSV.
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", newline="", delete=False,
+                                                 dir=os.path.dirname(CSV_PATH)) as f:
+                    temp_path = f.name
+                    writer = csv.DictWriter(f, fieldnames=fields)
+                    writer.writeheader()
+                    writer.writerows(old_rows)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp_path, CSV_PATH)
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
             return
         with open(CSV_PATH, "a", newline="") as f:
             if f.tell() == 0:
@@ -105,11 +126,17 @@ def ensure_storage():
 
 
 def save_row(row):
-    # Flask and the MQTT client run on several threads. Keep each append and any
-    # initial header together, and finish writing before reporting success.
+    ensure_storage()
+    # Flask handles requests on multiple threads. Keep each append and any
+    # initial header together, and finish writing before acknowledging the ESP32.
     with STORAGE_LOCK:
+        # Use the on-disk header, including any extra columns from older logs.
+        fields = FIELDS
+        if os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH):
+            with open(CSV_PATH, newline="") as existing:
+                fields = next(csv.reader(existing))
         with open(CSV_PATH, "a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
+            writer = csv.DictWriter(f, fieldnames=fields)
             if f.tell() == 0:
                 writer.writeheader()
             writer.writerow(row)
@@ -145,6 +172,9 @@ def to_json(row):
         "soil_pct": soil if soil is not None and soil >= 0 else None,  # firmware sends -1 = no soil sensor
         "temp_c": to_num(row.get("temp_c")),
         "humidity": to_num(row.get("humidity")),
+        "soil_raw": to_num(row.get("soil_raw")),
+        **{key: row.get(key) if key == "boot_id" else to_num(row.get(key))
+           for key in HEALTH_FIELDS},
         "seq": int(seq) if seq is not None else None,
         "verified": verified,  # True = valid ATECC608A signature, None = not checked
     }
@@ -152,7 +182,13 @@ def to_json(row):
 
 def make_row(data, verified=""):
     row = {"time": datetime.now().isoformat(timespec="seconds")}
-    row.update({k: data.get(k) for k in FIELDS[1:6]})
+    row.update({k: data.get(k) for k in FIELDS[1:] if k != "verified"})
+    # Accept main's earlier payload names without discarding their health data.
+    if row.get("wifi_rssi") is None:
+        row["wifi_rssi"] = data.get("rssi")
+    if row.get("uptime_ms") is None:
+        uptime_s = to_num(data.get("uptime_s"))
+        row["uptime_ms"] = int(uptime_s * 1000) if uptime_s is not None else None
     row["seq"] = data.get("seq", "")
     row["verified"] = verified
     return row
@@ -175,7 +211,7 @@ def verify_signature(pubkey_hex, message, sig_hex):
         der = utils.encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big"))
         key.verify(der, message, ec.ECDSA(hashes.SHA256()))
         return True
-    except (InvalidSignature, ValueError):
+    except (InvalidSignature, ValueError, TypeError):
         return False
 
 
@@ -228,7 +264,7 @@ class ReadingIntake:
         except (ValueError, KeyError, TypeError):
             self.log(f"REJECTED telemetry: not the expected JSON: {payload[:80]!r}")
             return False
-        if not isinstance(device, str) or not DEVICE_RE.match(device) or not isinstance(seq, int):
+        if not isinstance(device, str) or not DEVICE_RE.fullmatch(device) or type(seq) is not int or seq < 0:
             self.log(f"REJECTED telemetry: bad device or seq: {payload[:80]!r}")
             return False
         with self.lock:
@@ -246,6 +282,10 @@ class ReadingIntake:
             msg = json.loads(payload)
             key = (msg["device"], msg["seq"])
             sig = msg["sig"]
+            if (not isinstance(key[0], str) or not DEVICE_RE.fullmatch(key[0]) or
+                    type(key[1]) is not int or key[1] < 0 or
+                    not isinstance(sig, str) or not re.fullmatch(r"[0-9a-fA-F]{128}", sig)):
+                return False
         except (ValueError, KeyError, TypeError):
             self.log(f"REJECTED signature message: not the expected JSON: {payload[:80]!r}")
             return False
@@ -323,7 +363,7 @@ def add_reading():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return "Expected a JSON object", 400
-    if not isinstance(data.get("device"), str) or not DEVICE_RE.match(data["device"]):
+    if not isinstance(data.get("device"), str) or not DEVICE_RE.fullmatch(data["device"]):
         return "Expected a device ID of letters, digits, '-' or '_'", 400
     row = make_row(data)
     save_row(row)
@@ -349,12 +389,12 @@ def get_devices():
     return jsonify(sorted({r["device"] for r in load_rows() if r.get("device")}))
 
 
-ensure_storage()
-
-
 if __name__ == "__main__":
+    ensure_storage()
     print(f"Readings are saved to {CSV_PATH}", flush=True)
-    if MQTT_HOST:
+    if TRANSPORT == "mqtt":
+        if not MQTT_HOST:
+            raise SystemExit("EVE_TRANSPORT=mqtt requires EVE_MQTT_HOST")
         if not os.path.exists(CA_FILE):
             raise SystemExit(f"Broker root CA not found: {CA_FILE}")
         if not TRUSTED_PUBKEYS:
@@ -364,8 +404,8 @@ if __name__ == "__main__":
             print(f"Checking signatures for: {', '.join(TRUSTED_PUBKEYS)}", flush=True)
         start_mqtt(ReadingIntake(TRUSTED_PUBKEYS))
     else:
-        print("EVE_MQTT_HOST not set: no broker connection (dev mode, HTTP POST enabled).", flush=True)
+        print("Local HTTP/Node-RED baseline: no broker connection (EVE_TRANSPORT=http).", flush=True)
     print(f"HTTP POST /api/readings is {'ENABLED' if ALLOW_HTTP_POST else 'disabled'}", flush=True)
-    # The ESP32 no longer connects to this laptop (it talks to the broker), so by default the
-    # dashboard is only reachable from this machine. EVE_HTTP_HOST=0.0.0.0 shares it on the LAN.
-    app.run(host=os.environ.get("EVE_HTTP_HOST", "127.0.0.1"), port=5000)
+    # LAN access preserves direct ESP32 HTTP uploads. MQTT keeps main's loopback default.
+    default_host = "0.0.0.0" if TRANSPORT == "http" else "127.0.0.1"
+    app.run(host=os.environ.get("EVE_HTTP_HOST", default_host), port=5000)

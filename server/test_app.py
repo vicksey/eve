@@ -22,6 +22,9 @@ class ReadingStorageTests(unittest.TestCase):
         self.log_patch = patch("builtins.print")
         self.log_patch.start()
         self.addCleanup(self.log_patch.stop)
+        http = patch.object(server, "ALLOW_HTTP_POST", True)
+        http.start()
+        self.addCleanup(http.stop)
         self.client = server.app.test_client()
 
     def test_startup_creates_readable_storage_without_fake_readings(self):
@@ -110,6 +113,83 @@ class ReadingStorageTests(unittest.TestCase):
         self.assertIsNone(data[0]["verified"])
 
 
+    def test_old_csv_is_migrated_without_losing_recordings(self):
+        original = {"time": "2026-11-29T12:00:00", "device": "eve-1",
+                    "soil_raw": "2150", "soil_pct": "50", "temp_c": "23", "humidity": "61"}
+        with open(self.csv_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(original))
+            writer.writeheader()
+            writer.writerow(original)
+        server.ensure_storage()
+        server.ensure_storage()
+        self.client.post("/api/readings", json={"device": "eve-1", "boot_id": "abc",
+                         "sequence": 2, "uptime_ms": 60000, "sample_age_ms": 90000,
+                         "dropped": 0, "queued": 3})
+        with open(self.csv_path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 2)
+        for key, value in original.items():
+            self.assertEqual(rows[0][key], value)
+        self.assertEqual(rows[1]["sample_age_ms"], "90000")
+        data = self.client.get("/api/readings").get_json()
+        self.assertEqual(data[1]["boot_id"], "abc")
+        self.assertEqual(data[1]["sequence"], 2)
+        self.assertEqual(data[1]["uptime_ms"], 60000)
+
+    def test_migration_preserves_unknown_columns_when_appending(self):
+        with open(self.csv_path, "w", newline="") as f:
+            f.write("time,device,custom\n2026-11-29T12:00:00,eve-1,keep me\n")
+        server.ensure_storage()
+        self.client.post("/api/readings", json={"device": "eve-1", "sequence": 1})
+        with open(self.csv_path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(rows[0]["custom"], "keep me")
+        self.assertEqual(rows[1]["sequence"], "1")
+
+    def test_reliability_csv_migration_keeps_every_metric_and_original_values(self):
+        original = {"time": "2026-11-30T10:00:00", "device": "eve-1",
+                    "soil_raw": "2100", "soil_pct": "52", "temp_c": "21.0", "humidity": "45.0",
+                    "boot_id": "tested-boot", "sequence": "4886", "uptime_ms": "146552400",
+                    "sample_age_ms": "120", "wifi_rssi": "-61", "free_heap": "123456",
+                    "queued": "1", "dropped": "0", "extra": "preserve this too"}
+        with open(self.csv_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(original))
+            writer.writeheader()
+            writer.writerow(original)
+        server.ensure_storage()
+        with open(self.csv_path, "rb") as f:
+            before = f.read()
+        server.ensure_storage()
+        with open(self.csv_path, "rb") as f:
+            self.assertEqual(f.read(), before)
+        with open(self.csv_path, newline="") as f:
+            migrated = list(csv.DictReader(f))[0]
+        for key, value in original.items():
+            self.assertEqual(migrated[key], value)
+        row = self.client.get("/api/readings").get_json()[0]
+        for key in server.HEALTH_FIELDS:
+            expected = original[key] if key == "boot_id" else float(original[key])
+            self.assertEqual(row[key], expected)
+        self.assertIsNone(row["verified"])
+
+    def test_interrupted_schema_upgrade_does_not_truncate_original(self):
+        original = b"time,device,custom\r\n2026-11-30T10:00:00,eve-1,keep me\r\n"
+        with open(self.csv_path, "wb") as f:
+            f.write(original)
+        with patch.object(server.os, "replace", side_effect=OSError("simulated interruption")):
+            with self.assertRaises(OSError):
+                server.ensure_storage()
+        with open(self.csv_path, "rb") as f:
+            self.assertEqual(f.read(), original)
+        self.assertEqual(os.listdir(self.directory.name), ["readings.csv"])
+
+    def test_storage_failure_does_not_acknowledge_upload(self):
+        with patch.object(server, "save_row", side_effect=OSError("simulated disk failure")):
+            with patch.object(server.app.logger, "error"):
+                response = self.client.post("/api/readings", json={"device": "eve-1"})
+        self.assertEqual(response.status_code, 500)
+
+
 def sign(private_key, message):
     """What the ATECC608A does: ECDSA P-256 over SHA-256 of the exact bytes, returned as r||s hex."""
     from cryptography.hazmat.primitives import hashes
@@ -164,8 +244,16 @@ class SignedIntakeTests(unittest.TestCase):
         self.assertEqual((rows[0]["seq"], rows[0]["verified"]), ("1", "yes"))
 
     def test_signature_matches_cli_verifier(self):
+        import importlib.util
+        from pathlib import Path
+        verifier_path = Path(__file__).resolve().parents[1] / "tools" / "verify_signature.py"
+        spec = importlib.util.spec_from_file_location("eve_cli_verifier", verifier_path)
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
         t = self.telemetry(5)
-        self.assertTrue(server.verify_signature(self.pubhex, t, sign(self.key, t)))
+        signature = sign(self.key, t)
+        self.assertTrue(server.verify_signature(self.pubhex, t, signature))
+        self.assertTrue(verifier.verify(self.pubhex, t.decode(), signature))
 
     def test_changed_reading_is_rejected(self):
         t = self.telemetry(1)
@@ -232,6 +320,31 @@ class SignedIntakeTests(unittest.TestCase):
         self.assertEqual(server.parse_pubkeys(f"eve-1={self.pubhex.upper()}"), {"eve-1": self.pubhex})
         with self.assertRaises(SystemExit):
             server.parse_pubkeys("eve-1=abc")
+
+    def test_signed_queued_reading_preserves_health_and_both_sequence_counters(self):
+        data = json.loads(self.telemetry(1001))
+        data.update(boot_id="merged-boot", sequence=1, uptime_ms=30000, sample_age_ms=90000,
+                    wifi_rssi=-61, free_heap=120000, queued=3, dropped=0)
+        payload = json.dumps(data, separators=(",", ":")).encode()
+        self.intake.on_telemetry(payload)
+        self.assertTrue(self.intake.on_signature(self.sig_msg(1001, sign(self.key, payload))))
+        row = self.saved()[0]
+        self.assertEqual(row["seq"], "1001")
+        self.assertEqual(row["verified"], "yes")
+        for key in server.HEALTH_FIELDS:
+            self.assertEqual(row[key], str(data[key]))
+        # The legacy MQTT payload names are also retained in canonical health columns.
+        self.assertEqual(server.make_row({"rssi": -50, "uptime_s": 130})["wifi_rssi"], -50)
+        self.assertEqual(server.make_row({"rssi": -50, "uptime_s": 130})["uptime_ms"], 130000)
+
+    def test_malformed_signature_types_do_not_crash_intake(self):
+        for data in ({"device": [], "seq": 1, "sig": "a" * 128},
+                     {"device": "eve-1", "seq": [], "sig": "a" * 128},
+                     {"device": "eve-1", "seq": True, "sig": "a" * 128},
+                     {"device": "eve-1", "seq": -1, "sig": "a" * 128},
+                     {"device": "eve-1", "seq": 1, "sig": []}):
+            self.assertFalse(self.intake.on_signature(json.dumps(data).encode()))
+        self.assertEqual(self.saved(), [])
 
 
 if __name__ == "__main__":

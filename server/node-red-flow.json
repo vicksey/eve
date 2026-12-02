@@ -1,0 +1,151 @@
+[
+  {
+    "id": "eve24h",
+    "type": "tab",
+    "label": "EVE 24-hour reliability",
+    "disabled": false,
+    "info": "ESP32 -> POST /api/readings -> local Flask CSV server -> HTTP response. Acknowledges only after CSV storage. Start python3 server/app.py first."
+  },
+  {
+    "id": "eve-help",
+    "type": "comment",
+    "z": "eve24h",
+    "name": "Start Flask first; dashboard :5000; ESP32 sends to :1880/api/readings",
+    "info": "No extra Node-RED packages required. CSV is server/readings.csv. Debug sidebar shows incoming real samples. Do not add an immediate success response before storage.",
+    "x": 380,
+    "y": 60,
+    "wires": []
+  },
+  {
+    "id": "eve-in",
+    "type": "http in",
+    "z": "eve24h",
+    "name": "ESP32 JSON readings",
+    "url": "/api/readings",
+    "method": "post",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 150,
+    "y": 140,
+    "wires": [
+      [
+        "eve-prepare",
+        "eve-debug"
+      ]
+    ]
+  },
+  {
+    "id": "eve-prepare",
+    "type": "function",
+    "z": "eve24h",
+    "name": "JSON + bounded timeout",
+    "func": "msg.headers = {\"Content-Type\": \"application/json\"};\nmsg.requestTimeout = 2000;\nreturn msg;",
+    "outputs": 1,
+    "x": 400,
+    "y": 140,
+    "wires": [
+      [
+        "eve-store"
+      ]
+    ]
+  },
+  {
+    "id": "eve-store",
+    "type": "http request",
+    "z": "eve24h",
+    "name": "Save via Flask (fsync CSV)",
+    "method": "POST",
+    "ret": "txt",
+    "paytoqs": "ignore",
+    "url": "http://127.0.0.1:5000/api/readings",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": false,
+    "headers": [],
+    "x": 680,
+    "y": 140,
+    "wires": [
+      [
+        "eve-status"
+      ]
+    ]
+  },
+  {
+    "id": "eve-status",
+    "type": "function",
+    "z": "eve24h",
+    "name": "Return storage status to ESP32",
+    "func": "const code = Number(msg.statusCode);\nmsg.statusCode = Number.isInteger(code) && code >= 100 && code <= 599 ? code : 502;\nif (msg.statusCode === 502) msg.payload = \"CSV server unavailable; ESP32 must retry\";\nmsg.headers = {\"Content-Type\": \"text/plain\"};\nreturn msg;",
+    "outputs": 1,
+    "x": 690,
+    "y": 240,
+    "wires": [
+      [
+        "eve-response"
+      ]
+    ]
+  },
+  {
+    "id": "eve-response",
+    "type": "http response",
+    "z": "eve24h",
+    "name": "Acknowledge after save",
+    "statusCode": "",
+    "headers": {},
+    "x": 960,
+    "y": 240,
+    "wires": []
+  },
+  {
+    "id": "eve-debug",
+    "type": "debug",
+    "z": "eve24h",
+    "name": "Incoming samples (check response for save success)",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "x": 440,
+    "y": 340,
+    "wires": []
+  },
+  {
+    "id": "eve-catch",
+    "type": "catch",
+    "z": "eve24h",
+    "name": "Storage / flow errors",
+    "scope": [
+      "eve-prepare",
+      "eve-store",
+      "eve-status"
+    ],
+    "uncaught": false,
+    "x": 170,
+    "y": 240,
+    "wires": [
+      [
+        "eve-error"
+      ]
+    ]
+  },
+  {
+    "id": "eve-error",
+    "type": "function",
+    "z": "eve24h",
+    "name": "Retry on error",
+    "func": "msg.statusCode = 502;\nmsg.payload = \"CSV server unavailable; ESP32 must retry\";\nmsg.headers = {\"Content-Type\": \"text/plain\"};\nreturn msg;",
+    "outputs": 1,
+    "x": 400,
+    "y": 240,
+    "wires": [
+      [
+        "eve-response"
+      ]
+    ]
+  }
+]
