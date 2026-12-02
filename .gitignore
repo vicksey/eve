@@ -10,3 +10,6 @@ server/.env
 *.log
 serial.txt
 nvs.bin
+
+server/*.csv
+.venv/

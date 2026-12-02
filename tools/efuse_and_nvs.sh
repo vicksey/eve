@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # READ-ONLY checks for the Lab 6 demo. Close the Serial Monitor first (it holds the port).
 #   bash tools/efuse_and_nvs.sh summary <port>    # espefuse.py summary -> efuse_summary.txt
-#   bash tools/efuse_and_nvs.sh nvs <port>        # dump NVS and show what an attacker could read
+#   bash tools/efuse_and_nvs.sh nvs <port>        # explain the risk; never dump or print credentials
 # Find the port with: pio device list   (e.g. /dev/cu.usbserial-0001, /dev/ttyUSB0, COM5)
 #
 # NEVER run any espefuse burn_* command and never enable flash encryption or secure boot on a
@@ -23,11 +23,8 @@ case "$cmd" in
     echo "Saved to efuse_summary.txt"
     ;;
   nvs)
-    esp esptool.py --port "$port" read_flash 0x9000 0x5000 nvs.bin
-    echo "--- readable strings in NVS (this is what anyone with a USB cable can see) ---"
-    strings -n 6 nvs.bin | head -40
-    rm -f nvs.bin
-    echo "--- nvs.bin deleted. NVS is not encrypted without flash encryption (eFuses). ---"
+    echo "Raw NVS dumps contain credentials and are deliberately disabled."
+    echo "Use STATUS, press EN, then STATUS again to demonstrate persisted credentials without disclosure."
     ;;
   *) echo "unknown command: $cmd"; exit 2 ;;
 esac

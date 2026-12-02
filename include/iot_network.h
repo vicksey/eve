@@ -12,6 +12,9 @@ inline bool iotConnectWiFi(const char* ssid, const char* password, uint32_t time
   }
 
   WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
   WiFi.begin(ssid, password);
   Serial.print("Wi-Fi: connecting to ");
   Serial.print(ssid);
@@ -31,10 +34,15 @@ inline bool iotConnectWiFi(const char* ssid, const char* password, uint32_t time
   return false;
 }
 
-// Call before using the network. Reconnects if Wi-Fi dropped, so the device
-// keeps going on its own during the 72-hour unattended run.
+// Preserve sensor sampling while reconnecting with the provisioned credentials.
 inline bool iotEnsureWiFi(const char* ssid, const char* password) {
   if (WiFi.status() == WL_CONNECTED) return true;
-  Serial.println("Wi-Fi: lost. Reconnecting...");
-  return iotConnectWiFi(ssid, password, 5000);
+  if (ssid == nullptr || strlen(ssid) == 0) return false;
+  static uint32_t lastAttempt = 0;
+  if (millis() - lastAttempt >= 15000) {
+    lastAttempt = millis();
+    Serial.println("Wi-Fi lost. Reconnecting in background...");
+    WiFi.reconnect();
+  }
+  return false;
 }

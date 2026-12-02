@@ -32,8 +32,9 @@ function onReadings(rows) {
   renderAll();
 }
 
-function onStatus(ok) {
+function onStatus(ok, connection = null) {
   state.online = ok;
+  state.connection = connection;
   renderStatus();  // also re-checks "No new data since ..." while nothing arrives
 }
 

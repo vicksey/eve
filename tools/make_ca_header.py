@@ -3,12 +3,12 @@
 
 Root certificates are public, so the PEMs and the generated header live in Git.
 
-Default (HiveMQ Cloud, root = ISRG Root X1):
+Default (verified EMQX deployment, root = DigiCert Global Root G2):
     python3 tools/make_ca_header.py
 
-EMQX Serverless (root = DigiCert Global Root CA):
+Refresh from the official EMQX CA asset, then validate against your deployment:
     curl -o certs/broker_root.pem https://assets.emqx.com/data/emqxsl-ca.crt
-    python3 tools/make_ca_header.py --name "DigiCert Global Root CA"
+    python3 tools/make_ca_header.py --name "DigiCert Global Root G2 (verified EMQX deployment)"
 
 Always compare the printed subject and SHA-256 fingerprint with what
 `openssl s_client -connect <broker>:8883 -servername <broker> -showcerts`
@@ -55,9 +55,9 @@ def as_c_string(pem):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--root", default=os.path.join(ROOT, "certs", "broker_root.pem"))
-    p.add_argument("--name", default="ISRG Root X1", help="printed by the firmware when it connects")
+    p.add_argument("--name", default="DigiCert Global Root G2 (verified EMQX deployment)", help="printed by the firmware when it connects")
     p.add_argument("--wrong", default=os.path.join(ROOT, "certs", "wrong_root.pem"))
-    p.add_argument("--wrong-name", default="DigiCert Global Root G2")
+    p.add_argument("--wrong-name", default="ISRG Root X1 (negative test)")
     p.add_argument("--out", default=os.path.join(ROOT, "include", "iot_ca_certs.h"))
     a = p.parse_args()
 

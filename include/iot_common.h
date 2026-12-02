@@ -15,7 +15,8 @@ inline void iotStartSerial(const char* activityName) {
 }
 
 inline void iotInitI2C() {
-  Wire.begin(IoTPins::I2C_SDA, IoTPins::I2C_SCL);
+  // The ATECC608A wake-up pulse requires 100 kHz (same as Lab 6).
+  Wire.begin(IoTPins::I2C_SDA, IoTPins::I2C_SCL, 100000);
 }
 
 inline void iotInitSPI() {

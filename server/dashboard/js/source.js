@@ -39,13 +39,15 @@ const ApiSource = {
     let timer;
     async function poll() {
       try {
-        const rows = await getJSON(readingsUrl(device, HISTORY_POINTS, lastTime));
+        const [rows, connection] = await Promise.all([
+          getJSON(readingsUrl(device, HISTORY_POINTS, lastTime)), getJSON("/api/status"),
+        ]);
         if (stopped) return;
         if (rows.length) {
           lastTime = rows.at(-1).time;
           onReadings(rows);
         }
-        onStatus(true);
+        onStatus(true, connection);
       } catch {
         if (!stopped) onStatus(false);
       }
