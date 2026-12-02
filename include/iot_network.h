@@ -10,6 +10,9 @@ inline bool iotConnectWiFi(uint32_t timeoutMs = 15000) {
   }
 
   WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.print("Connecting to WiFi");
   const uint32_t start = millis();
@@ -28,10 +31,14 @@ inline bool iotConnectWiFi(uint32_t timeoutMs = 15000) {
   return false;
 }
 
-// EVE: call before each upload. Reconnects if Wi-Fi dropped, so the device
-// keeps going on its own during the 72-hour unattended run.
+// Reconnect without blocking sensor sampling during an unattended run.
 inline bool iotEnsureWiFi() {
   if (WiFi.status() == WL_CONNECTED) return true;
-  Serial.println("WiFi lost. Reconnecting...");
-  return iotConnectWiFi(5000);
+  static uint32_t lastAttempt = 0;
+  if (millis() - lastAttempt >= 15000) {
+    lastAttempt = millis();
+    Serial.println("WiFi lost. Reconnecting in background...");
+    WiFi.reconnect();
+  }
+  return false;
 }

@@ -13,6 +13,7 @@
 import csv
 import math
 import os
+import tempfile
 from datetime import datetime
 from threading import Lock
 
@@ -22,14 +23,41 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Files in server/dashboard/ are served at the site root (/, /css/..., /js/...).
 app = Flask(__name__, static_folder=os.path.join(HERE, "dashboard"), static_url_path="")
-CSV_PATH = os.path.join(HERE, "readings.csv")
+CSV_PATH = os.environ.get("EVE_CSV_PATH", os.path.join(HERE, "readings.csv"))
 FIELDS = ["time", "device", "soil_raw", "soil_pct", "temp_c", "humidity"]
+HEALTH_FIELDS = ["boot_id", "sequence", "uptime_ms", "sample_age_ms",
+                 "wifi_rssi", "free_heap", "queued", "dropped"]
+FIELDS += HEALTH_FIELDS
 STORAGE_LOCK = Lock()
 
 
 def ensure_storage():
     """Create the CSV and header even before the first sensor reading arrives."""
     with STORAGE_LOCK:
+        if os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH):
+            with open(CSV_PATH, newline="") as f:
+                reader = csv.DictReader(f)
+                if reader.fieldnames and set(FIELDS).issubset(reader.fieldnames):
+                    return
+                old_rows = list(reader)
+                fields = list(dict.fromkeys(FIELDS + (reader.fieldnames or [])))
+            # Preserve old recordings when adding reliability columns. Replace
+            # atomically so interruption cannot leave a half-rewritten CSV.
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", newline="", delete=False,
+                                                 dir=os.path.dirname(CSV_PATH)) as f:
+                    temp_path = f.name
+                    writer = csv.DictWriter(f, fieldnames=fields)
+                    writer.writeheader()
+                    writer.writerows(old_rows)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp_path, CSV_PATH)
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
+            return
         with open(CSV_PATH, "a", newline="") as f:
             if f.tell() == 0:
                 csv.DictWriter(f, fieldnames=FIELDS).writeheader()
@@ -39,8 +67,13 @@ def save_row(row):
     # Flask handles requests on multiple threads. Keep each append and any
     # initial header together, and finish writing before acknowledging the ESP32.
     with STORAGE_LOCK:
+        # Use the on-disk header, including any extra columns from older logs.
+        fields = FIELDS
+        if os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH):
+            with open(CSV_PATH, newline="") as existing:
+                fields = next(csv.reader(existing))
         with open(CSV_PATH, "a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=FIELDS)
+            writer = csv.DictWriter(f, fieldnames=fields)
             if f.tell() == 0:
                 writer.writeheader()
             writer.writerow(row)
@@ -74,6 +107,9 @@ def to_json(row):
         "soil_pct": soil if soil is not None and soil >= 0 else None,  # firmware sends -1 = no soil sensor
         "temp_c": to_num(row.get("temp_c")),
         "humidity": to_num(row.get("humidity")),
+        "soil_raw": to_num(row.get("soil_raw")),
+        **{key: row.get(key) if key == "boot_id" else to_num(row.get(key))
+           for key in HEALTH_FIELDS},
     }
 
 

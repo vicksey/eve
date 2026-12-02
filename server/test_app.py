@@ -83,6 +83,39 @@ class ReadingStorageTests(unittest.TestCase):
         self.assertEqual(len(rows), 12)
         self.assertEqual({int(row["soil_raw"]) for row in rows}, set(range(12)))
 
+    def test_old_csv_is_migrated_without_losing_recordings(self):
+        original = {"time": "2026-11-29T12:00:00", "device": "eve-1",
+                    "soil_raw": "2150", "soil_pct": "50", "temp_c": "23", "humidity": "61"}
+        with open(self.csv_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(original))
+            writer.writeheader()
+            writer.writerow(original)
+        server.ensure_storage()
+        server.ensure_storage()
+        self.client.post("/api/readings", json={"device": "eve-1", "boot_id": "abc",
+                         "sequence": 2, "uptime_ms": 60000, "sample_age_ms": 90000,
+                         "dropped": 0, "queued": 3})
+        with open(self.csv_path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 2)
+        for key, value in original.items():
+            self.assertEqual(rows[0][key], value)
+        self.assertEqual(rows[1]["sample_age_ms"], "90000")
+        data = self.client.get("/api/readings").get_json()
+        self.assertEqual(data[1]["boot_id"], "abc")
+        self.assertEqual(data[1]["sequence"], 2)
+        self.assertEqual(data[1]["uptime_ms"], 60000)
+
+    def test_migration_preserves_unknown_columns_when_appending(self):
+        with open(self.csv_path, "w", newline="") as f:
+            f.write("time,device,custom\n2026-11-29T12:00:00,eve-1,keep me\n")
+        server.ensure_storage()
+        self.client.post("/api/readings", json={"device": "eve-1", "sequence": 1})
+        with open(self.csv_path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(rows[0]["custom"], "keep me")
+        self.assertEqual(rows[1]["sequence"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

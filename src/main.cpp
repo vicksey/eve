@@ -2,19 +2,23 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <DHT.h>
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
 #include "iot_common.h"
 #include "iot_display.h"
 #include "iot_network.h"
+#include "iot_secure_element.h"
 
 // EVE: Environmental Vitality Engine
 //
 // Every READ_INTERVAL_MS: read soil moisture + DHT11 (temp, humidity),
 //   show them on the OLED, and turn on the red LED if a threshold is crossed.
-// Every SEND_INTERVAL_MS: POST the latest reading as JSON to SERVER_URL.
+// Every SEND_INTERVAL_MS: queue a sample; retry uploads until acknowledged.
 
 // ---- Timing ----
 constexpr uint32_t READ_INTERVAL_MS = 2000;  // DHT11 can't be read faster than once a second
 constexpr uint32_t SEND_INTERVAL_MS = 30000;
+constexpr uint32_t UPLOAD_RETRY_MS = 5000;
 
 // ---- Soil sensor (capacitive, AOUT on GPIO35) ----
 // Set to false if the soil sensor is unplugged
@@ -45,6 +49,33 @@ struct Reading {
 
 DHT dht(IoTPins::DHT_DATA, DHT11);
 Reading latest = {};
+uint32_t latestReadMs = 0;
+
+struct PendingReading {
+  Reading reading;
+  uint32_t uptimeMs;
+  uint32_t sequence;
+};
+
+// One day of 30-second samples. RAM survives network outages, but not resets.
+constexpr size_t QUEUE_CAPACITY = 24 * 60 * 60 / (SEND_INTERVAL_MS / 1000);
+PendingReading pending[QUEUE_CAPACITY];
+size_t queueHead = 0;
+size_t queueCount = 0;
+uint32_t sequence = 0;
+uint32_t dropped = 0;
+char bootId[17];
+
+void queueReading() {
+  if (queueCount == QUEUE_CAPACITY) {
+    queueHead = (queueHead + 1) % QUEUE_CAPACITY;
+    --queueCount;
+    ++dropped;
+    Serial.println("Upload buffer full: oldest sample dropped.");
+  }
+  pending[(queueHead + queueCount) % QUEUE_CAPACITY] = {latest, latestReadMs, ++sequence};
+  ++queueCount;
+}
 
 // Average of SOIL_SAMPLES analog reads (0-4095).
 int readSoilRaw() {
@@ -91,15 +122,26 @@ String jsonNum(float v) {
 }
 
 // POST the reading to the dashboard. Returns the HTTP status code (negative = no connection).
-int sendReading(const Reading& r) {
+int sendReading(const PendingReading& sample) {
+  const Reading& r = sample.reading;
   String body = String("{\"device\":\"") + DEVICE_ID + "\"" +
                 ",\"soil_raw\":" + r.soilRaw +
                 ",\"soil_pct\":" + r.soilPct +
                 ",\"temp_c\":" + jsonNum(r.tempC) +
-                ",\"humidity\":" + jsonNum(r.humidity) + "}";
+                ",\"humidity\":" + jsonNum(r.humidity) +
+                ",\"boot_id\":\"" + bootId + "\"" +
+                ",\"sequence\":" + sample.sequence +
+                ",\"uptime_ms\":" + sample.uptimeMs +
+                ",\"sample_age_ms\":" + uint32_t(millis() - sample.uptimeMs) +
+                ",\"wifi_rssi\":" + WiFi.RSSI() +
+                ",\"free_heap\":" + ESP.getFreeHeap() +
+                ",\"queued\":" + queueCount +
+                ",\"dropped\":" + dropped + "}";
 
   HTTPClient http;
-  http.begin(SERVER_URL);
+  http.setConnectTimeout(1000);
+  http.setTimeout(1500);
+  if (!http.begin(SERVER_URL)) return -1;
   http.addHeader("Content-Type", "application/json");
   int code = http.POST(body);
   http.end();
@@ -130,13 +172,28 @@ String fmtValue(float v, const char* unit) {
 }
 
 void setup() {
+  // Disable brownout resets before initializing peripherals or Wi-Fi.
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+
   iotStartSerial("EVE: Environmental Vitality Engine");
+  snprintf(bootId, sizeof(bootId), "%08lx%08lx",
+           (unsigned long)esp_random(), (unsigned long)esp_random());
+  Serial.printf("Boot ID: %s; upload buffer: %u samples (24 h at 30 s)\n",
+                bootId, (unsigned)QUEUE_CAPACITY);
   iotInitI2C();
   iotInitSPI();
   iotInitDisplay();
 
   pinMode(IoTPins::LED_1, OUTPUT);
   pinMode(IoTPins::SOIL_ADC, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(IoTPins::SOIL_ADC, ADC_11db);
+
+  if (!iotCheckATECC608A()) {
+    Serial.println("Continuing plant monitoring; ATECC608A check did not pass.");
+    iotDisplayLines("ATECC608A check failed", "See Serial Monitor", "Continuing EVE...");
+    delay(3000);
+  }
 
   if (!initDHT11()) {
     iotDisplayLines("DHT11 not found", "Check GPIO27 wiring", "See Serial Monitor");
@@ -148,14 +205,20 @@ void setup() {
     iotDisplayLines("EVE", "Joining WiFi...", WIFI_SSID);
     iotConnectWiFi();
   }
+  latest = readSensors();
+  latestReadMs = millis();
+  if (strlen(SERVER_URL) > 0) queueReading();
 }
 
 void loop() {
   static uint32_t lastRead = 0;
-  static uint32_t lastSend = 0;
+  static uint32_t lastSend = millis();
+  static uint32_t lastUpload = millis() - UPLOAD_RETRY_MS;
+  static uint32_t uploadInterval = UPLOAD_RETRY_MS;
 
   if (iotEvery(READ_INTERVAL_MS, lastRead)) {
     latest = readSensors();
+    latestReadMs = millis();
     String alert = checkAlerts(latest);
     digitalWrite(IoTPins::LED_1, alert.length() ? HIGH : LOW);
 
@@ -171,9 +234,22 @@ void loop() {
   }
 
   if (strlen(SERVER_URL) > 0 && iotEvery(SEND_INTERVAL_MS, lastSend)) {
-    if (iotEnsureWiFi()) {
-      sendReading(latest);
-    }
-    // TODO: if offline, buffer readings and send them once Wi-Fi is back.
+    queueReading();
+    Serial.printf("Sample %lu queued; pending=%u dropped=%lu\n",
+                  (unsigned long)sequence, (unsigned)queueCount, (unsigned long)dropped);
   }
+
+  if (strlen(SERVER_URL) > 0 && iotEnsureWiFi() && queueCount > 0 &&
+      iotEvery(uploadInterval, lastUpload)) {
+    const int code = sendReading(pending[queueHead]);
+    if (code >= 200 && code < 300) {
+      queueHead = (queueHead + 1) % QUEUE_CAPACITY;
+      --queueCount;
+      uploadInterval = 100;  // Drain the backlog while still running the sensor loop.
+    } else {
+      uploadInterval = UPLOAD_RETRY_MS;
+    }
+    lastUpload = millis();
+  }
+  delay(1);
 }
