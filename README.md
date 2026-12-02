@@ -1,84 +1,106 @@
 # EVE: Environmental Vitality Engine
 
 CS 147 project, Group 27. An ESP32 plant monitor: soil moisture + temperature + humidity,
-local alerts (red LED + OLED), and readings uploaded over Wi-Fi to a dashboard.
+local alerts (red LED + OLED), and signed readings sent over MQTT/TLS to our Lab 6 cloud broker,
+then to a live dashboard.
+
+```
+ESP32 (+ ATECC608A) --Wi-Fi--> router --MQTT over TLS :8883--> cloud broker --MQTT over TLS--> server/app.py --> dashboard
+```
+
+The board and the laptop only connect *outward* to the broker, so they can be on different networks.
+
+## Security (Lab 6)
+
+| Mitigation | Where | How to show it |
+|---|---|---|
+| TLS with the broker certificate verified against our root CA | `net.setCACert()` in `src/main.cpp`, roots in `include/iot_ca_certs.h` | Serial: `MQTT: connected over TLS, broker certificate verified`; type `CA WRONG` (TLS error -9984), then `CA GOOD` |
+| No credentials in the code: typed once over Serial, stored in NVS | `runProvisioning()` / `loadCreds()` | `PROVISION` prompt; `bash tools/check_secrets.sh` |
+| Every reading signed by the ATECC608A (key never leaves the chip) | `initSecureElement()` / `signPayload()` | Public key at boot; `python3 tools/verify_signature.py --log serial.txt` |
+| Server accepts only validly signed, non-replayed readings | `ReadingIntake` in `server/app.py` | Server log `SAVED ... signature valid`; `python3 tools/attack_demo.py` shows forged/replayed readings REJECTED |
+| Flash encryption / secure boot: explained, **not** enabled (kit boards) | — | `bash tools/efuse_and_nvs.sh summary <port>` |
+
+Known limits: NVS isn't encrypted (`bash tools/efuse_and_nvs.sh nvs <port>` shows it), the Serial
+console is unauthenticated, USB flashing is unsigned, and the dashboard has no login (it only
+listens on this machine by default).
+
+**Kit rules:** never run `espefuse.py burn_*`, never enable flash encryption or secure boot, and
+never write or lock the ATECC608A. Type `FORGET` before returning the kit.
 
 ## Setup (once)
 
 1. Install VS Code with the **PlatformIO** extension, and Python 3.
-2. Copy `include/secrets_example.h` to `include/secrets.h` (gitignored) and fill in:
-   - `WIFI_SSID` / `WIFI_PASSWORD`: a **2.4 GHz** network (a phone hotspot works; eduroam doesn't)
-   - `SERVER_URL`: `"http://<laptop-ip>:5000/api/readings"`, or `""` to skip Wi-Fi
-   - `DEVICE_ID`: `"eve-1"`, `"eve-2"`, ... (one per board)
-3. `pip install flask`
+2. `pip install -r server/requirements.txt`
+3. **Broker root CA.** `include/iot_ca_certs.h` ships with **ISRG Root X1** (HiveMQ Cloud).
+   On **EMQX Serverless** (DigiCert Global Root CA), run:
+   ```sh
+   curl -o certs/broker_root.pem https://assets.emqx.com/data/emqxsl-ca.crt
+   python3 tools/make_ca_header.py --name "DigiCert Global Root CA"
+   ```
+   Check the printed subject/fingerprint against the last issuer from
+   `openssl s_client -connect <broker>:8883 -servername <broker> -showcerts </dev/null`.
+4. **Firmware settings** (not secret): `TEAM_ID` and `DEVICE_ID` in `include/eve_config.h`.
+5. **Wiring:** plug the ATECC608A Qwiic breakout into the I²C bus (see Wiring). No other changes.
+6. **Upload** (PlatformIO: Upload), open the **Serial Monitor** (115200), press **EN**, and type
+   `PROVISION` within 3 s. Enter the Wi-Fi SSID/password (2.4 GHz; eduroam won't work), the broker
+   host, port 8883, and this device's own MQTT username/password. They're saved in NVS.
+   Never show this on screen.
+7. Copy the **Device public key** printed at boot.
+8. **Server:** `cp server/.env.example server/.env` and fill in the broker host, a *separate*
+   server credential, `EVE_TEAM_ID`, and `EVE_DEVICE_PUBKEYS=eve-1=<the public key>`.
+   `server/.env` is gitignored.
 
 ## Run
 
-**Device:** plug in the ESP32, then in PlatformIO click **Upload** and open the **Serial Monitor**
-(115200 baud). You should see a reading every 2 s, also shown on the OLED.
+**Device:** after provisioning it connects by itself. Serial commands: `STATUS`, `PUBKEY`,
+`CA WRONG`, `CA GOOD`, `FORGET`, `HELP` (`PROVISION` within 3 s of boot).
+Each reading every 30 s prints a `PUB` line (the exact JSON) and a `SIG` line (the signature).
 
 **Server + dashboard:** `python server/app.py`, then open http://localhost:5000.
-The ESP32 sends a reading every 30 s; it's saved to `server/readings.csv` and shows up on the dashboard.
+The server prints `MQTT: connected ... over TLS` and one `SAVED` / `REJECTED` line per reading.
+Readings go to `server/readings.csv` (with `seq` and `verified` columns); the dashboard polls
+every 5 s and its table shows ✓ for verified readings.
 
-Flask creates `server/readings.csv` with a header on startup. Each successful
-`POST /api/readings` is written to disk before the server replies `200 OK`, and
-the terminal prints `Saved reading to ...`. The dashboard reads that same CSV
-through `GET /api/readings` and polls for updates every 5 s. You can inspect
-http://localhost:5000/api/readings directly; `[]` means no readings have arrived.
-The file persists when Flask restarts.
-
-`WIFI_SSID` is your Wi-Fi network's name and `WIFI_PASSWORD` is its password.
-Replace both placeholders in `include/secrets.h` and upload the firmware after
-saving. The ESP32 and laptop must use the same reachable network. If you switch
-to a phone hotspot, update `SERVER_URL` to the laptop's new IP on that hotspot.
-
-To verify CSV persistence and the dashboard API using temporary test files:
-
-```sh
-python3 -m unittest discover -s server -p 'test_*.py'
-```
+**Verify signatures yourself:** save the Serial output to `serial.txt`
+(`pio device monitor -f log2file`), then `python3 tools/verify_signature.py --log serial.txt`.
 
 **No board?**
-- `python server/fake_esp32.py` (second terminal) sends made-up readings to the server.
-  Options: `--device eve-2`, `--soil`, `--interval 2`.
 - http://localhost:5000/?demo shows fake data without the server's data at all (for styling work).
+- `python server/fake_esp32.py` posts fake readings over HTTP: dev mode only (no `EVE_MQTT_HOST`,
+  or `EVE_ALLOW_HTTP_POST=1`).
 
-> If uploads fail (`-> -1` in the Serial Monitor): laptop and ESP32 must be on the same network,
-> allow Python through the Windows firewall, and check the laptop IP hasn't changed.
+**Tests:** `python3 -m unittest discover -s server -p 'test_*.py'`
+
+> Board says `MQTT: failed, state -2` with a TLS error: wrong root CA for your broker (see Setup 3).
+> `state -2` without a TLS error: network blocks port 8883 or the host is wrong (`STATUS`, re-`PROVISION`).
+> `state 4/5`: wrong MQTT username/password, or no permission for `iot/<TEAM_ID>/#` in the broker console.
+> Server rejects everything as `replay` after you erased the board's flash: the seq counter restarted;
+> move `server/readings.csv` aside.
 
 ## Test the temperature sensor connection
-
-Connect the ESP32 over USB and wire the DHT11 as listed below. Close any Serial
-Monitor, then run this in a PlatformIO terminal:
 
 ```sh
 pio test -e esp32dev -f test_dht_connection
 ```
 
-This uploads a standalone hardware test (no Wi-Fi or OLED required). It tries up
-to three times, two seconds apart, to read temperature and humidity from the
-DHT11 on GPIO27. `PASSED` means the sensor responded with valid data; `FAILED`
-means it did not respond successfully, so check power, ground, the data wire,
-and the pull-up resistor for a bare sensor. Disconnect any buzzer from GPIO27.
-The test prints the readings or wiring checks at 115200 baud.
-
-To compile the test without uploading or running it:
-
-```sh
-pio test -e esp32dev -f test_dht_connection --without-uploading --without-testing
-```
-
-After testing, restore the plant monitor firmware with `pio run -e esp32dev -t upload`.
+A standalone hardware test (no Wi-Fi or OLED). It tries up to three times, two seconds apart, to
+read the DHT11 on GPIO27. `PASSED` = valid data; `FAILED` = check power, ground, the data wire, and
+the pull-up resistor for a bare sensor. Disconnect any buzzer from GPIO27. Afterwards restore the
+firmware with `pio run -e esp32dev -t upload`.
 
 ## Layout
 
 | Path | What it is |
 |---|---|
-| `src/main.cpp` | Firmware: read sensors, check thresholds, show on OLED, POST to server |
-| `include/iot_*.h` | Kit helpers copied from the labs (pins, OLED, Wi-Fi) |
-| `server/app.py` | Flask server: saves readings to a CSV, serves the dashboard + `/api/readings`, `/api/devices` |
-| `server/fake_esp32.py` | Sends fake readings, for testing without the board |
+| `src/main.cpp` | Firmware: sensors, local alerts, NVS credentials, MQTT/TLS, ATECC608A signing, Serial commands |
+| `include/eve_config.h` | Non-secret settings: `TEAM_ID`, `DEVICE_ID` |
+| `include/iot_ca_certs.h` | Generated root CA certificates (public) |
+| `include/iot_*.h` | Kit helpers from the labs (pins, OLED, Wi-Fi) |
+| `certs/` | Root CA PEMs: broker root (also used by the server) and the "wrong" root for `CA WRONG` |
+| `server/app.py` | Flask server: MQTT subscriber (signature + replay checks), CSV storage, dashboard + API |
 | `server/dashboard/` | Dashboard: `index.html`, `css/`, `js/` (`components/` has one file per section) |
+| `tools/` | `make_ca_header.py`, `check_secrets.sh`, `verify_signature.py`, `attack_demo.py`, `efuse_and_nvs.sh` |
+| `docs/device_sheet.md` | Lab 6 one-page "How to talk to our device" sheet |
 
 ## Wiring
 
@@ -86,6 +108,7 @@ After testing, restore the plant monitor firmware with `pio run -e esp32dev -t u
 |---|---|
 | Capacitive soil sensor | AOUT to D35 (GPIO35), VCC to 3V3, GND to GND |
 | DHT11 (temp + humidity) | DATA to GPIO27, VCC to 3V3, GND to GND. Bare 4-pin sensor: 4.7k-10k pull-up from DATA to 3V3, pin 3 unused |
+| ATECC608A (Qwiic) | I²C: SDA D21, SCL D22, 3V3, GND. Address 0x60, bus at 100 kHz |
 | SPI OLED | same as labs (CS 5, DC 16, RST 17, SCK 18, MOSI 23) |
 | Alert LED | LED_1 (GPIO2, red) |
 
@@ -97,4 +120,5 @@ If the soil sensor is unplugged, set `SOIL_SENSOR_CONNECTED = false` in `src/mai
 - Save per-plant thresholds on the server and have the ESP32 fetch them
 - Email alerts in `server/app.py`
 - Calibrate `SOIL_RAW_DRY` / `SOIL_RAW_WET` in `src/main.cpp`
-- Buffer readings while Wi-Fi is down (72-hour run)
+- Buffer readings while offline (72-hour run)
+- Dashboard login + HTTPS before exposing it beyond this machine

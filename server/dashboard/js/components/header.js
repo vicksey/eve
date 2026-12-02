@@ -36,7 +36,7 @@ export function renderStatus() {
   } else if (!last) {
     text = "Waiting for data..."; mode = "stale";
     notice = { title: `No readings from ${state.device} yet`,
-      sub: "Check the board is powered, on Wi-Fi, and has SERVER_URL set in secrets.h." };
+      sub: "Check the board is powered, provisioned (PROVISION), and connected to the broker (STATUS), and that server/app.py shows MQTT: connected." };
   } else if (!isDemo && Date.now() - new Date(last.time) > STALE_MS) {
     text = `No new data since ${fmtWhen(last.time)}`; mode = "stale";
     notice = { title: `No new data from ${state.device} for ${fmtAgo(last.time)}`,

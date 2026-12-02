@@ -1,5 +1,6 @@
 # Pretends to be an ESP32: POSTs a made-up reading to the server every few seconds.
-# Handy for testing the dashboard without the board.
+# Handy for testing the dashboard without the board (HTTP dev mode only: with the broker
+# configured, POST is off unless EVE_ALLOW_HTTP_POST=1 in server/.env).
 #   python server/fake_esp32.py                      # eve-1, every 5 s, no soil sensor
 #   python server/fake_esp32.py --device eve-2 --soil --interval 2
 
