@@ -76,15 +76,3 @@ because their eFuse configuration is permanent.
 -   The device retries Wi-Fi connection attempts every 10 seconds.
 -   If Wi-Fi is unavailable, the OLED reports the connection status.
     Readings during an outage are currently not buffered.
-
-## Current Limitations
-
--   The dashboard uses local HTTP and has no login.
--   Device NVS is not encrypted.
--   Serial provisioning and USB flashing require physical access and are
-    not fully hardened.
--   Data is not buffered during network or broker outages.
--   CSV storage is suitable for a small demonstration, not a large
-    deployment.
--   The device is USB-powered and uses more power than a deep-sleep
-    battery design.
