@@ -36,7 +36,8 @@ kit wiring, red LED GPIO2. USB flashing only. No pin or key changes.
 encryption on the kit. Physical USB/flash access is a threat; the raw NVS dump
 demo is deliberately disabled. RAM buffering is lost on reset; capacity is
 2,880 samples, with new generations dropped/counted when full. Flask is a
-localhost classroom UI, not a public authenticated web service.
+localhost classroom UI with a username login and per-IP rate limiting, not a
+hardened public web service (no HTTPS; shared password not yet set).
 
 Use [setup](cloud_setup.md), [runbook](demo_runbook.md), and
 [architecture](architecture.md) for operations and presentation questions.

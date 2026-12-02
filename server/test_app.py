@@ -11,6 +11,13 @@ from unittest.mock import patch
 import app as server
 
 
+def logged_in_client(user="ericli"):
+    client = server.app.test_client()
+    with client.session_transaction() as sess:
+        sess["user"] = user
+    return client
+
+
 class ReadingStorageTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -25,7 +32,12 @@ class ReadingStorageTests(unittest.TestCase):
         http = patch.object(server, "ALLOW_HTTP_POST", True)
         http.start()
         self.addCleanup(http.stop)
-        self.client = server.app.test_client()
+        users = patch.object(server, "DASHBOARD_USERS", frozenset({"ericli", "vickyzhang", "ryanyu"}))
+        users.start()
+        self.addCleanup(users.stop)
+        server.API_LIMITER.reset()
+        server.LOGIN_LIMITER.reset()
+        self.client = logged_in_client()
 
     def test_startup_creates_readable_storage_without_fake_readings(self):
         server.ensure_storage()
@@ -45,7 +57,7 @@ class ReadingStorageTests(unittest.TestCase):
         self.assertEqual(rows[0]["temp_c"], "23.5")
 
         # A new client reads persisted data, rather than an in-memory buffer.
-        client = server.app.test_client()
+        client = logged_in_client()
         data = client.get("/api/readings?device=eve-1").get_json()
         self.assertEqual(len(data), 1)
         for key in ("device", "soil_pct", "temp_c", "humidity"):
@@ -350,3 +362,85 @@ class SignedIntakeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoginAndRateLimitTests(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("DASHBOARD_USERS", frozenset({"ericli", "vickyzhang", "ryanyu"})),
+                            ("DASHBOARD_PASSWORD", "")):
+            p = patch.object(server, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        quiet = patch("builtins.print")
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        server.API_LIMITER.reset()
+        server.LOGIN_LIMITER.reset()
+        self.client = server.app.test_client()
+
+    def login(self, username, password="anything"):
+        return self.client.post("/login", data={"username": username, "password": password})
+
+    def test_dashboard_and_api_require_login(self):
+        for path in ("/", "/index.html"):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 302)
+            self.assertTrue(r.headers["Location"].endswith("/login"))
+        for path in ("/api/readings", "/api/devices", "/api/status", "/api/me"):
+            self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.client.get("/login").status_code, 200)
+        self.assertEqual(self.client.get("/css/base.css").status_code, 200)
+
+    def test_allowed_users_log_in_with_any_password_for_now(self):
+        for user in ("ericli", "VickyZhang", "ryanyu"):
+            client = server.app.test_client()
+            r = client.post("/login", data={"username": user, "password": "whatever"})
+            self.assertEqual(r.status_code, 302)
+            self.assertEqual(client.get("/api/me").get_json(), {"user": user.lower()})
+            self.assertEqual(client.get("/").status_code, 200)
+
+    def test_unknown_user_or_empty_password_is_rejected(self):
+        self.assertEqual(self.login("mallory").status_code, 401)
+        self.assertEqual(self.login("ericli", "").status_code, 401)
+        self.assertEqual(self.client.get("/api/devices").status_code, 401)
+
+    def test_configured_shared_password_is_enforced(self):
+        with patch.object(server, "DASHBOARD_PASSWORD", "s3cret"):
+            self.assertEqual(self.login("ericli", "wrong").status_code, 401)
+            self.assertEqual(self.login("ericli", "s3cret").status_code, 302)
+
+    def test_logout_ends_session(self):
+        self.login("ericli")
+        self.assertEqual(self.client.post("/logout").status_code, 302)
+        self.assertEqual(self.client.get("/api/devices").status_code, 401)
+
+    def test_user_removed_from_env_loses_access(self):
+        self.login("ryanyu")
+        with patch.object(server, "DASHBOARD_USERS", frozenset({"ericli"})):
+            self.assertEqual(self.client.get("/api/devices").status_code, 401)
+
+    def test_api_is_rate_limited_per_client(self):
+        self.login("ericli")
+        with patch.object(server.API_LIMITER, "limit", 3):
+            codes = [self.client.get("/api/devices").status_code for _ in range(4)]
+            self.assertEqual(codes, [200, 200, 200, 429])
+            r = self.client.get("/api/readings")
+            self.assertGreaterEqual(int(r.headers["Retry-After"]), 1)
+            other = self.client.get("/api/devices", environ_base={"REMOTE_ADDR": "10.0.0.9"})
+            self.assertEqual(other.status_code, 200)  # a different IP has its own budget
+
+    def test_login_attempts_are_rate_limited(self):
+        with patch.object(server.LOGIN_LIMITER, "limit", 2):
+            self.assertEqual(self.login("mallory").status_code, 401)
+            self.assertEqual(self.login("mallory").status_code, 401)
+            r = self.login("ericli")  # even a valid login waits once the budget is spent
+            self.assertEqual(r.status_code, 429)
+            self.assertIn("Retry-After", r.headers)
+
+    def test_rate_limit_window_slides(self):
+        now = [0.0]
+        limiter = server.RateLimiter(2, window_s=60, clock=lambda: now[0])
+        self.assertEqual([limiter.check("ip"), limiter.check("ip")], [0, 0])
+        self.assertEqual(limiter.check("ip"), 60)
+        now[0] = 60.0
+        self.assertEqual(limiter.check("ip"), 0)

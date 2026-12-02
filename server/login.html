@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1F3D27">
+<title>EVE Dashboard - Log in</title>
+<!-- Served by server/app.py at /login. The "ERROR" comment is replaced with a fixed message. -->
+<link rel="stylesheet" href="css/base.css">
+<style>
+  body { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+  .login { width: 100%; max-width: 360px; background: var(--surface); border: 1px solid var(--line);
+           border-radius: var(--radius); padding: 28px; }
+  .login h1 { margin: 0; color: var(--forest); font-size: 1.6rem; }
+  .login small { color: var(--ink-3); }
+  .login label { display: block; margin-top: 18px; font-size: .9rem; color: var(--ink-2); }
+  .login input { display: block; width: 100%; margin-top: 6px; padding: 10px 12px;
+                 border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+  .login button { width: 100%; margin-top: 22px; padding: 11px; border: 0; border-radius: 10px;
+                  background: var(--leaf); color: #fff; font-weight: 600; cursor: pointer; }
+  .error { margin: 16px 0 0; padding: 10px 12px; border-radius: 10px;
+           background: var(--crit-soft); color: var(--crit); font-size: .9rem; }
+</style>
+</head>
+<body>
+<form class="login" method="post" action="/login">
+  <h1>EVE</h1>
+  <small>Environmental Vitality Engine</small>
+  <!--ERROR-->
+  <label>Username
+    <input name="username" autocomplete="username" autocapitalize="none" required autofocus>
+  </label>
+  <label>Password
+    <input name="password" type="password" autocomplete="current-password" required>
+  </label>
+  <button type="submit">Log in</button>
+</form>
+</body>
+</html>
