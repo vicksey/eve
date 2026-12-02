@@ -20,6 +20,7 @@ export const isDemo = new URLSearchParams(location.search).has("demo");
 
 async function getJSON(url) {
   const res = await fetch(url);
+  if (res.status === 401) location.href = "/login";  // session expired or server restarted
   if (!res.ok) throw new Error(`${url} -> ${res.status}`);
   return res.json();
 }

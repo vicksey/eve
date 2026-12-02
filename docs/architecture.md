@@ -73,8 +73,11 @@ choices and, if the panel asks, describe how you would measure them.
   slot 0 key; it never provisions, replaces keys or locks the chip.
 - **Device power loss:** Last Will reports offline after broker detection. NVS
   credentials/counter survive; RAM data does not. A new boot ID makes this visible.
-- **Dashboard/server:** local-only unauthenticated HTTP UI. Do not expose it to the
-  internet. No remote actuation/threshold-sync or email service was added; visual
+- **Dashboard/server:** local-only HTTP UI behind a session login (usernames from
+  `EVE_DASHBOARD_USERS` in `server/.env`; logins/logouts are logged with a timestamp).
+  `/api/*` and login attempts are rate limited per client IP (HTTP 429). The shared
+  password is currently blank, so any password works for the listed users, and there's
+  no HTTPS. Do not expose it to the internet. No remote actuation/threshold-sync or email service was added; visual
   dashboard alerts, OLED and LED are the demonstrated alert path.
 - **Hardware safety:** wiring and GPIO map are unchanged. No eFuses are burned;
   secure boot/flash encryption stay disabled. Raw NVS credential dumps are disabled

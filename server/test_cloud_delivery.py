@@ -23,6 +23,7 @@ class ConfirmedDeliveryTests(unittest.TestCase):
         self.path = os.path.join(self.directory.name, 'demo.csv')
         p = patch.object(server, 'CSV_PATH', self.path)
         p.start(); self.addCleanup(p.stop)
+        server.API_LIMITER.reset()
         self.key = ec.generate_private_key(ec.SECP256R1())
         self.pubkey = self.key.public_key().public_bytes(serialization.Encoding.X962,
             serialization.PublicFormat.UncompressedPoint)[1:].hex()
@@ -192,7 +193,11 @@ class ConfirmedDeliveryTests(unittest.TestCase):
         with patch.object(server, 'DEVICE_STATUS', {}), patch.object(server, 'BROKER_CONNECTED', True):
             self.assertTrue(server.record_device_status('eve-1', b'{"device":"eve-1","online":false}'))
             self.assertFalse(server.record_device_status('eve-2', b'{"device":"eve-1","online":true}'))
-            response = server.app.test_client().get('/api/status').get_json()
+            client = server.app.test_client()
+            with patch.object(server, 'DASHBOARD_USERS', frozenset({'ericli'})):
+                with client.session_transaction() as sess:
+                    sess['user'] = 'ericli'
+                response = client.get('/api/status').get_json()
             self.assertTrue(response['mqtt_connected'])
             self.assertFalse(response['devices']['eve-1']['online'])
 

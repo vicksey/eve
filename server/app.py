@@ -13,6 +13,10 @@
 #   last one saved for that device (rejects forged and replayed readings).
 #
 # API
+#   Dashboard and GET APIs need a login (/login). Allowed usernames: EVE_DASHBOARD_USERS in
+#   server/.env; EVE_DASHBOARD_PASSWORD is a shared password (blank = any non-empty password).
+#   /api/* and login attempts are rate limited per client IP (429 + Retry-After).
+#
 #   GET  /api/readings?device=eve-1&limit=90   latest readings, oldest first
 #                     &since=<time>            only readings newer than <time>
 #   GET  /api/devices                          device IDs that have sent data
@@ -21,16 +25,19 @@
 
 import csv
 import hashlib
+import hmac
 import json
 import math
 import os
 import re
+import secrets
 import time
 import tempfile
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timedelta
 from threading import Lock
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, redirect, request, session
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -84,6 +91,15 @@ STATUS_LOCK = Lock()
 BROKER_CONNECTED = False
 DEVICE_STATUS = {}
 SIG_WAIT_S = 15  # how long a reading waits for its signature message
+
+# Dashboard login. Usernames come from server/.env; a blank shared password accepts any
+# non-empty password (temporary, for the class demo). A random key means logins reset on restart.
+DASHBOARD_USERS = frozenset(u.strip().lower() for u in os.environ.get("EVE_DASHBOARD_USERS", "").split(",")
+                            if u.strip())
+DASHBOARD_PASSWORD = os.environ.get("EVE_DASHBOARD_PASSWORD", "")
+app.secret_key = os.environ.get("EVE_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                  PERMANENT_SESSION_LIFETIME=timedelta(hours=8))
 
 
 def parse_pubkeys(text):
@@ -478,12 +494,120 @@ def start_mqtt(intake):
 
 
 # ---------------------------------------------------------------------
+# Rate limiting and login
+# ---------------------------------------------------------------------
+
+class RateLimiter:
+    """Sliding window: at most `limit` requests per `window_s` seconds for each key (client IP)."""
+
+    def __init__(self, limit, window_s=60, clock=time.monotonic):
+        self.limit, self.window_s, self.clock = limit, window_s, clock
+        self.hits, self.lock = {}, Lock()
+
+    def check(self, key):
+        """Returns 0 if allowed (and counts the request), else seconds until the next is allowed."""
+        now = self.clock()
+        with self.lock:
+            if len(self.hits) > 1024:  # forget idle clients so the table can't grow without bound
+                self.hits = {k: q for k, q in self.hits.items() if q and now - q[-1] < self.window_s}
+            q = self.hits.setdefault(key, deque())
+            while q and now - q[0] >= self.window_s:
+                q.popleft()
+            if len(q) >= self.limit:
+                return max(1, math.ceil(self.window_s - (now - q[0])))
+            q.append(now)
+            return 0
+
+    def reset(self):
+        with self.lock:
+            self.hits.clear()
+
+
+# The dashboard polls about 24 API requests a minute per open tab.
+API_LIMITER = RateLimiter(int(os.environ.get("EVE_API_RATE_LIMIT", "120")))
+LOGIN_LIMITER = RateLimiter(int(os.environ.get("EVE_LOGIN_RATE_LIMIT", "10")))
+LOGIN_PAGE = os.path.join(HERE, "login.html")
+
+
+def login_page(message="", status=200):
+    with open(LOGIN_PAGE, encoding="utf-8") as f:
+        page = f.read()
+    error = f'<p class="error" role="alert">{message}</p>' if message else ""  # fixed strings only
+    return page.replace("<!--ERROR-->", error), status, {"Content-Type": "text/html; charset=utf-8"}
+
+
+def audit(event):
+    print(f"{datetime.now().isoformat(timespec='seconds')} {event} ip={request.remote_addr}", flush=True)
+
+
+@app.before_request
+def rate_limit_and_require_login():
+    path, method = request.path, request.method
+    limiter = API_LIMITER if path.startswith("/api/") else LOGIN_LIMITER if (path, method) == ("/login", "POST") else None
+    if limiter:
+        retry = limiter.check(request.remote_addr or "unknown")
+        if retry:
+            headers = {"Retry-After": str(retry)}
+            if limiter is LOGIN_LIMITER:
+                audit("LOGIN RATE-LIMITED")
+                body, status, page_headers = login_page("Too many login attempts. Try again in a minute.", 429)
+                return body, status, {**page_headers, **headers}
+            return jsonify(error="Too many requests"), 429, headers
+    if path in ("/login", "/logout") or path.startswith(("/css/", "/js/")):
+        return None
+    if (path, method) == ("/api/readings", "POST"):
+        return None  # device upload: guarded by transport mode and EVE_ALLOW_HTTP_POST instead
+    if session.get("user") in DASHBOARD_USERS:
+        return None
+    if path.startswith("/api/"):
+        return jsonify(error="Login required"), 401
+    return redirect("/login")
+
+
+@app.get("/login")
+def show_login():
+    if session.get("user") in DASHBOARD_USERS:
+        return redirect("/")
+    return login_page()
+
+
+@app.post("/login")
+def do_login():
+    user = request.form.get("username", "").strip().lower()
+    password = request.form.get("password", "")
+    password_ok = bool(password) and (not DASHBOARD_PASSWORD or
+                                      hmac.compare_digest(password.encode(), DASHBOARD_PASSWORD.encode()))
+    if user in DASHBOARD_USERS and password_ok:
+        session.clear()
+        session["user"] = user
+        session.permanent = True
+        audit(f"LOGIN OK user={user}")
+        return redirect("/")
+    # Unknown names aren't logged: people sometimes type a password into the username box.
+    audit(f"LOGIN FAILED user={user if user in DASHBOARD_USERS else '<unknown>'}")
+    return login_page("Invalid username or password.", 401)
+
+
+@app.post("/logout")
+def logout():
+    if session.get("user"):
+        audit(f"LOGOUT user={session['user']}")
+    session.clear()
+    return redirect("/login")
+
+
+# ---------------------------------------------------------------------
 # HTTP routes
 # ---------------------------------------------------------------------
 
 @app.get("/")
 def dashboard():
     return app.send_static_file("index.html")
+
+
+@app.get("/api/me")
+def whoami():
+    return jsonify(user=session.get("user"))
 
 
 @app.post("/api/readings")
@@ -539,6 +663,11 @@ if __name__ == "__main__":
         validate_mqtt_config()
     ensure_storage()
     print(f"Readings are saved to {CSV_PATH}", flush=True)
+    if not DASHBOARD_USERS:
+        print("WARNING: EVE_DASHBOARD_USERS is empty in server/.env; nobody can log in", flush=True)
+    elif not DASHBOARD_PASSWORD:
+        print("WARNING: EVE_DASHBOARD_PASSWORD is blank; any password works for "
+              + ", ".join(sorted(DASHBOARD_USERS)), flush=True)
     if TRANSPORT == "mqtt":
         start_mqtt(ReadingIntake(TRUSTED_PUBKEYS))
     else:

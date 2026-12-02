@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_HOST = "o309d1ef.ala.us-east-1.emqxsl.com"
@@ -35,7 +36,9 @@ def main():
     values = dict(EVE_TRANSPORT="mqtt", EVE_MQTT_HOST=host, EVE_MQTT_PORT="8883",
                   EVE_MQTT_USER=user, EVE_MQTT_PASS=password, EVE_TEAM_ID=team,
                   EVE_DEVICE_PUBKEYS=f"{device}={public_key}", EVE_ALLOW_HTTP_POST="0",
-                  EVE_HTTP_HOST="127.0.0.1", EVE_CSV_PATH="server/demo_readings.csv")
+                  EVE_HTTP_HOST="127.0.0.1", EVE_CSV_PATH="server/demo_readings.csv",
+                  EVE_DASHBOARD_USERS="ericli,vickyzhang,ryanyu", EVE_DASHBOARD_PASSWORD="",
+                  EVE_SECRET_KEY=secrets.token_hex(32))
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as f:
         for key, value in values.items():
